@@ -9,11 +9,13 @@ Created on Wed Mar  6 11:54:26 2024
 
 #%% Libraries
 
+import os
 from datetime import date, datetime
 from plotnine import *
 import pandas as pd
 from scipy.stats import t
 import statsmodels
+import statsmodels.stats.multitest  # needed by p_val_cor; plain `import statsmodels` doesn't load submodules
 import numpy as np
 import linearmodels as lm
 from plotnine import scale_fill_manual,labs
@@ -83,7 +85,7 @@ def write_data (dat, operational_comp=True):
     theoretical=dat[0].to_array().values.flatten()
     HRES_truth=dat[1].to_array().values.flatten()
     nwp_det=dat[2].to_array().values.flatten()
-    AI_det_1=dat[3].to_array().values.flatten()
+    AI_det_1=dat[3].values.flatten()
     AI_det_2=dat[4].to_array().values.flatten()
     if operational_comp==False:
         AI_det_3=dat[5].to_array().values.flatten()
@@ -107,9 +109,9 @@ def prep_all (theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=Non
     
     theoretical=theoretical.sel( time=slice(start_theoretical,end_theoretical))
     HRES_truth=HRES_truth.sel( time=slice(start_theoretical,end_theoretical))
-    
+
     nwp_det = nwp_det.isel(prediction_timedelta = deltatime)
-    AI_det_1 = AI_det_1.isel(prediction_timedelta = deltatime)
+    AI_det_1 = AI_det_1.sel(prediction_timedelta = 72)
     AI_det_2 = AI_det_2.isel(prediction_timedelta = deltatime)
     if operational_comp==False:
         AI_det_3 = AI_det_3.isel(prediction_timedelta = deltatime)
@@ -608,6 +610,11 @@ def comp_RMSE_tail(dat, dat_mem, operational_comp, greater, HRES_ground,quant=No
         
     else:
 
+
+        ###########################################################################
+        # IF OPERATIONAL == TRUE
+        ###########################################################################
+
         if HRES_ground==True:
             
             sq_err_HRES=(HRES_variable_quant-HRES_truth_variable_quant)**2
@@ -850,6 +857,8 @@ def RMSE_all(dat_tot, greater=True, HRES_ground=False, operational_comp=True, no
     RMSE_ANZ=comp_RMSE_tail(dat_tot[22], dat_tot[23], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
     print('comp RMSE all')
     RMSE=comp_RMSE_tail(dat_tot[24], dat_tot[25], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
+
+    print('------')
 
     RMSE=np.array([RMSE_NH, RMSE_SH,RMSE_tropics,RMSE_EXTRA,RMSE_ARC,RMSE_ANT,
                 RMSE_EU,RMSE_NAM,RMSE_NAT,RMSE_NAP,RMSE_EA,RMSE_ANZ, RMSE])
@@ -1496,7 +1505,7 @@ def RMSE_point_global(dat, dat_mem, quant=0.95, greater=True, HRES_ground=True, 
                 formula=("Values ~ 1"),
                 data=lat_lon_data).fit(cov_type="clustered", cluster_entity=False, cluster_time=True)
                  
-                t_stat=model_cluster.tstats
+                t_stat=model_cluster.tstats.iloc[0]  # positional; tstats is a 1-element Series indexed by 'Intercept'
 
 
     
@@ -1525,7 +1534,10 @@ def RMSE_point_global(dat, dat_mem, quant=0.95, greater=True, HRES_ground=True, 
 def p_val_cor (dat,df=36,alpha=0.1):
     
     dat["Model"]=np.where((dat["Model"] == "ML"),"DL",dat["Model"]) 
-    p_val=2*(t.cdf(-abs(dat['t_stat']), df))
+    # Coerce to plain floats (handles entries that are 1-element Series from older runs)
+    tstat=dat['t_stat'].apply(lambda x: float(np.asarray(x).item())).astype(float)
+    dat['t_stat']=tstat
+    p_val=2*(t.cdf(-np.abs(tstat), df))
     sig_cor=(statsmodels.stats.multitest.fdrcorrection(p_val,alpha=0.1)[0])*1
     dat["Significant_cor"]=sig_cor
     dat["Sig_Model_cor"]=np.where((dat["Significant_cor"] == 0),"NA",dat["Model"]) 
@@ -1981,7 +1993,11 @@ def qqplot_extreme(dat_mem, quant, operational_comp, greater, guide_true=False):
     
 
 
-def qqplot_all(dat_tot, quant=0.95, greater=True, HRES_ground=False, operational_comp=True, temperature=True):
+def qqplot_all(dat_tot, quant=0.95, greater=True, HRES_ground=False, operational_comp=True, temperature=True, fig_prefix=None):
+    # fig_prefix: e.g. 'figs/qqplot_temp_5d_cold_q10'. If given, the 6-panel macro-region figure
+    # is saved to f'{fig_prefix}_macro.png'. The returned 12-panel grid is saved by the caller.
+    if fig_prefix is not None:
+        os.makedirs(os.path.dirname(fig_prefix) or '.', exist_ok=True)
     
     if temperature==True:
     
@@ -1998,7 +2014,8 @@ def qqplot_all(dat_tot, quant=0.95, greater=True, HRES_ground=False, operational
         qq_ANT=pw.load_ggplot(qqplot_extreme(dat_tot[11], quant, operational_comp=operational_comp, greater=greater, guide_true=True)+\
         labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='Antartic'))
             
-        #((qq_NH|qq_SH)/(qq_tropics|qq_EXTRA)/(qq_ARC|qq_ANT)).savefig(r'C:\Users\leool650\OneDrive - Uppsala universitet\Desktop\Alvex_py\Model_comparison\fig\5_macro_oper.png')
+        if fig_prefix is not None:
+            ((qq_NH|qq_SH)/(qq_tropics|qq_EXTRA)/(qq_ARC|qq_ANT)).savefig(f'{fig_prefix}_macro.png')
         
         qq_EU=pw.load_ggplot(qqplot_extreme(dat_tot[13], quant, operational_comp=operational_comp, greater=greater)+\
         labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='Europe'))
@@ -2028,7 +2045,8 @@ def qqplot_all(dat_tot, quant=0.95, greater=True, HRES_ground=False, operational
         qq_ANT=pw.load_ggplot(qqplot_extreme(dat_tot[11], quant, operational_comp=operational_comp, greater=greater, guide_true=True)+\
         labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='Antartic'))
             
-        #((qq_NH|qq_SH)/(qq_tropics|qq_EXTRA)/(qq_ARC|qq_ANT)).savefig(r'C:\Users\leool650\OneDrive - Uppsala universitet\Desktop\Alvex_py\Model_comparison\fig\5_macro_oper.png')
+        if fig_prefix is not None:
+            ((qq_NH|qq_SH)/(qq_tropics|qq_EXTRA)/(qq_ARC|qq_ANT)).savefig(f'{fig_prefix}_macro.png')
         
         qq_EU=pw.load_ggplot(qqplot_extreme(dat_tot[13], quant, operational_comp=operational_comp, greater=greater)+\
         labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='Europe'))
