@@ -1,0 +1,19 @@
+# Downloaded / ingested data (recreate with download_data.py)
+data/
+2020_data/
+2020_temp_data/
+*.zarr/
+*.nc
+*.part
+
+# Cached results and old pickles
+results/
+*.pkl
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# figs
+figs/

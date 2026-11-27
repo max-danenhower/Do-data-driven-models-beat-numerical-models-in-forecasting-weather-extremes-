@@ -4,2077 +4,765 @@ Created on Wed Mar  6 11:54:26 2024
 
 @author: leool650
 
+Data preparation and RMSE / significance computations work for any set of models
+(see config.py). Results are keyed by the model keys of config.FORECASTS.
 """
 
 
 #%% Libraries
 
 import os
+import time
+import warnings
+from dataclasses import dataclass, field
 from datetime import date, datetime
-from plotnine import *
+
+import linearmodels as lm
+import numpy as np
 import pandas as pd
-from scipy.stats import t
+import patchworklib as pw
 import statsmodels
 import statsmodels.stats.multitest  # needed by p_val_cor; plain `import statsmodels` doesn't load submodules
-import numpy as np
-import linearmodels as lm
-from plotnine import scale_fill_manual,labs
-import patchworklib as pw
+import xarray as xr
+from plotnine import *
+from plotnine import scale_fill_manual, labs
+from scipy.stats import t
+
+import config
+import data
 
 
-#%% Data preparation 
+def _duration(seconds):
+    """'1:02:03', '2:03' or '4.2s'."""
+    if seconds < 60:
+        return f'{seconds:.1f}s'
+    m, s = divmod(int(round(seconds)), 60)
+    h, m = divmod(m, 60)
+    return f'{h}:{m:02d}:{s:02d}' if h else f'{m}:{s:02d}'
 
 
-def prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=None,lower_latitude=-90,upper_latitude=90, lower_longitude=-1, upper_longitude=361, operational_comp=True):
-    
-    
-    
-    
-    if lower_latitude>upper_latitude:
-        
-        theoretical=theoretical.where(np.logical_or(theoretical['latitude'] >= lower_latitude, theoretical['latitude'] <= upper_latitude), drop=True)
-        HRES_truth=HRES_truth.where(np.logical_or(HRES_truth['latitude'] >= lower_latitude, HRES_truth['latitude'] <= upper_latitude), drop=True)
-        nwp_det=nwp_det.where(np.logical_or(nwp_det['latitude'] >= lower_latitude, nwp_det['latitude'] <= upper_latitude), drop=True)
-        AI_det_1=AI_det_1.where(np.logical_or(AI_det_1['latitude'] >= lower_latitude, AI_det_1['latitude'] <= upper_latitude), drop=True)
-        AI_det_2=AI_det_2.where(np.logical_or(AI_det_2['latitude'] >= lower_latitude, AI_det_2['latitude'] <= upper_latitude), drop=True)
-        if operational_comp==False:
-            AI_det_3=AI_det_3.where(np.logical_or(AI_det_3['latitude'] >= lower_latitude, AI_det_3['latitude'] <= upper_latitude), drop=True)
-        
+#%% Data preparation
+
+@dataclass
+class Fields:
+    """All fields for one variable and lead time, on one (sub-)grid.
+
+    Arrays are numpy with dims (time, longitude, latitude); `time` is the valid time.
+    truths:    {truth key: array}   e.g. 'era5', 'hres_t0'
+    forecasts: {model key: array}   in the order given to load_fields
+    """
+    var: str
+    lead_days: int
+    lat: np.ndarray
+    lon: np.ndarray
+    time: np.ndarray
+    truths: dict
+    forecasts: dict
+    region_name: str = 'Global'
+
+    @property
+    def models(self):
+        return list(self.forecasts)
+
+    @property
+    def shape(self):
+        return (len(self.time), len(self.lon), len(self.lat))
+
+    # Flattened coordinates, matching arr.ravel() of a (time, lon, lat) array
+    def cos_weights(self):
+        w = np.cos(np.deg2rad(self.lat))
+        return np.tile(w / np.mean(w), len(self.time) * len(self.lon))
+
+    def flat_lat(self):
+        return np.tile(self.lat, len(self.lon) * len(self.time))
+
+    def flat_lon(self):
+        return np.tile(np.repeat(self.lon, len(self.lat)), len(self.time))
+
+    def flat_time(self):
+        return np.repeat(self.time, len(self.lat) * len(self.lon))
+
+    def region(self, name):
+        """Subset to one of config.REGIONS."""
+        box = config.REGIONS[name]
+        lat_m = _box_mask(self.lat, box.get('lat'))
+        lon_m = _box_mask(self.lon, box.get('lon'))
+        cut = lambda a: a[:, lon_m][:, :, lat_m]
+        return Fields(self.var, self.lead_days, self.lat[lat_m], self.lon[lon_m], self.time,
+                      {k: cut(v) for k, v in self.truths.items()},
+                      {k: cut(v) for k, v in self.forecasts.items()}, region_name=name)
+
+    def to_xarray(self, key):
+        """A truth or forecast field as a DataArray (for plotting / quantiles)."""
+        arr = self.truths[key] if key in self.truths else self.forecasts[key]
+        return xr.DataArray(arr, dims=('time', 'longitude', 'latitude'),
+                            coords=dict(time=self.time, longitude=self.lon, latitude=self.lat), name=key)
+
+
+def _box_mask(coord, bounds):
+    if bounds is None:
+        return np.ones(coord.shape, bool)
+    lo, hi = bounds
+    if lo > hi:
+        return (coord >= lo) | (coord <= hi)
+    return (coord >= lo) & (coord <= hi)
+
+
+def load_fields(var, lead_days, models=None, truths=('era5',)):
+    """Load truths and forecasts for one variable and lead time (days).
+
+    Forecasts are matched to the truth at valid time = init time + lead. Models that do not
+    have this lead are skipped with a warning. Replaces prep_all().
+    """
+    models = list(config.ACTIVE_FORECASTS if models is None else models)
+    lead_h = 24 * lead_days
+    fc = {}
+    for m in models:
+        da = data.load(m, var)
+        if lead_h not in da['prediction_timedelta'].values:
+            warnings.warn(f'{m} has no {lead_days}-day lead; left out of this comparison')
+            continue
+        fc[m] = da.sel(prediction_timedelta=lead_h, drop=True).sel(time=slice(config.INIT_START, config.INIT_END))
+    if not fc:
+        raise ValueError(f'no model has a {lead_days}-day lead')
+
+    init = fc[next(iter(fc))]['time'].values
+    for m, da in fc.items():
+        if not np.array_equal(da['time'].values, init):
+            init = np.intersect1d(init, da['time'].values)
+            warnings.warn(f'{m} covers different init times; using the {len(init)} common ones')
+    valid = init + np.timedelta64(lead_h, 'h')
+
+    order = ('time', 'longitude', 'latitude')
+    tr = {}
+    for k in truths:
+        da = data.load(k, var)
+        tr[k] = da.sel(time=valid).transpose(*order).values
+        lat, lon = da['latitude'].values, da['longitude'].values
+    arrs = {}
+    for m, da in fc.items():
+        if not (np.array_equal(da['latitude'].values, lat) and np.array_equal(da['longitude'].values, lon)):
+            raise ValueError(f'{m} is not on the truth grid; re-run download_data.py')
+        arrs[m] = da.sel(time=init).transpose(*order).values
+    return Fields(var, lead_days, lat, lon, valid, tr, arrs)
+
+
+#%% Significance tests
+
+def _clustered_tstat(diff, lat, lon, time):
+    """t-statistic of mean(diff) with standard errors clustered by grid point and by time."""
+    _, latlon = np.unique(np.round(lat, 2) * 1000 + np.round(lon, 2), return_inverse=True)
+    df = pd.DataFrame({'Latlon': latlon, 'Time': time, 'Predicted': diff}).set_index(['Latlon', 'Time'])
+    res = lm.PanelOLS(df['Predicted'], pd.DataFrame({'Intercept': 1.0}, index=df.index)
+                      ).fit(cov_type='clustered', cluster_entity=True, cluster_time=True)
+    return float(res.tstats.iloc[0])
+
+
+def _weighted_tstat(diff, w):
+    """Non-clustered, cos-weighted t-statistic (robust=False; for debugging)."""
+    var = np.sum(w * (diff - np.mean(diff)) ** 2) / (len(diff) - 1)
+    return np.mean(w * diff) * len(diff) ** 0.5 / var ** 0.5
+
+
+#%% Regional RMSE
+
+def rmse_region(f, quant=None, greater=True, reference=config.DEFAULT_REFERENCE,
+                score_truth='era5', select_by=None, robust=True, proper=False):
+    """Cos-weighted RMSE of every model over one region, with significance tests.
+
+    quant       None = all points; otherwise keep points beyond this quantile of the selector
+    greater     True: upper tail (> quantile); False: lower tail (< quantile)
+    reference   model the others are tested against ('s <model>' columns), or None
+    score_truth truth the forecasts are scored against ('era5' or 'hres_t0')
+    select_by   None = select extremes on ERA5; a model key = select on that model's forecast
+                (the old no_hedging=True is select_by='hres')
+    robust      True: errors clustered by grid point and time; False: plain weighted t-test
+    proper      True: return the threshold-weighted scores of Appendix B instead
+
+    Returns a Series: one RMSE per model, then 's <model>' (1 = significantly different from
+    the reference, two-sided 5 %) for each non-reference model, then 's Best' (1 = best model
+    significantly better than the runner-up, one-sided 5 %). Replaces comp_RMSE_tail().
+    """
+    models = f.models
+    if reference is not None and reference not in models:
+        raise ValueError(f'reference {reference!r} not among the models {models}')
+    o_sel = f.truths['era5'].ravel()
+    w = f.cos_weights()
+
+    if proper:
+        if quant is None:
+            raise ValueError('proper=True needs a quantile')
+        n = len(o_sel)
+        a = np.quantile(o_sel, quant)
+        first = np.sum(w[o_sel > a] * (o_sel[o_sel > a] - a) ** 2) / n
+        out = {}
+        for m in models:
+            fc = f.forecasts[m].ravel()
+            k = fc > a
+            s2 = first - np.sum(w[k] * (fc[k] - a) ** 2) / n \
+                 - np.sum(2 * w[k] * (o_sel[k] - fc[k]) * (fc[k] - a)) / n
+            mse = np.sum(w * (fc - o_sel) ** 2) / n
+            out[m] = s2 if greater else mse - s2
+        return pd.Series(out, dtype=float)
+
+    selector = o_sel if select_by is None else f.forecasts[select_by].ravel()
+    if quant is None:
+        keep = slice(None)
     else:
-    
-        theoretical=theoretical.where(np.logical_and(theoretical['latitude'] >= lower_latitude, theoretical['latitude'] <= upper_latitude), drop=True)
-        HRES_truth=HRES_truth.where(np.logical_and(HRES_truth['latitude'] >= lower_latitude, HRES_truth['latitude'] <= upper_latitude), drop=True)
-        nwp_det=nwp_det.where(np.logical_and(nwp_det['latitude'] >= lower_latitude, nwp_det['latitude'] <= upper_latitude), drop=True)
-        AI_det_1=AI_det_1.where(np.logical_and(AI_det_1['latitude'] >= lower_latitude, AI_det_1['latitude'] <= upper_latitude), drop=True)
-        AI_det_2=AI_det_2.where(np.logical_and(AI_det_2['latitude'] >= lower_latitude, AI_det_2['latitude'] <= upper_latitude), drop=True)
-        if operational_comp==False:
-            AI_det_3=AI_det_3.where(np.logical_and(AI_det_3['latitude'] >= lower_latitude, AI_det_3['latitude'] <= upper_latitude), drop=True)
-        
-    if lower_longitude>upper_longitude:
-        
-        theoretical=theoretical.where(np.logical_or(theoretical['longitude'] >= lower_longitude, theoretical['longitude'] <= upper_longitude), drop=True)
-        HRES_truth=HRES_truth.where(np.logical_or(HRES_truth['longitude'] >= lower_longitude, HRES_truth['longitude'] <= upper_longitude), drop=True)
-        nwp_det=nwp_det.where(np.logical_or(nwp_det['longitude'] >= lower_longitude, nwp_det['longitude'] <= upper_longitude), drop=True)
-        AI_det_1=AI_det_1.where(np.logical_or(AI_det_1['longitude'] >= lower_longitude, AI_det_1['longitude'] <= upper_longitude), drop=True)
-        AI_det_2=AI_det_2.where(np.logical_or(AI_det_2['longitude'] >= lower_longitude, AI_det_2['longitude'] <= upper_longitude), drop=True)
-        if operational_comp==False:
-            AI_det_3=AI_det_3.where(np.logical_or(AI_det_3['longitude'] >= lower_longitude, AI_det_3['longitude'] <= upper_longitude), drop=True)
-        
+        thr = np.quantile(selector, quant)
+        keep = selector > thr if greater else selector < thr
+
+    obs = f.truths[score_truth].ravel()[keep]
+    wq = w[keep]
+    n = len(obs)
+    sq = {m: (f.forecasts[m].ravel()[keep] - obs) ** 2 for m in models}
+    rmse = {m: (np.sum(wq * sq[m]) / n) ** 0.5 for m in models}
+
+    if robust:
+        lat, lon, time = f.flat_lat()[keep], f.flat_lon()[keep], f.flat_time()[keep]
+        test = lambda d: _clustered_tstat(d, lat, lon, time)
     else:
-        theoretical=theoretical.where(np.logical_and(theoretical['longitude'] >= lower_longitude, theoretical['longitude'] <= upper_longitude), drop=True)
-        HRES_truth=HRES_truth.where(np.logical_and(HRES_truth['longitude'] >= lower_longitude, HRES_truth['longitude'] <= upper_longitude), drop=True)
-        nwp_det=nwp_det.where(np.logical_and(nwp_det['longitude'] >= lower_longitude, nwp_det['longitude'] <= upper_longitude), drop=True)
-        AI_det_1=AI_det_1.where(np.logical_and(AI_det_1['longitude'] >= lower_longitude, AI_det_1['longitude'] <= upper_longitude), drop=True)
-        AI_det_2=AI_det_2.where(np.logical_and(AI_det_2['longitude'] >= lower_longitude, AI_det_2['longitude'] <= upper_longitude), drop=True)
-        if operational_comp==False:
-            AI_det_3=AI_det_3.where(np.logical_and(AI_det_3['longitude'] >= lower_longitude, AI_det_3['longitude'] <= upper_longitude), drop=True)
-        
-            
-    if operational_comp==False:
-        
-        return theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3
-        
+        test = lambda d: _weighted_tstat(d, wq)
+
+    tstats = {}   # (a, b) -> t of mean(sq[a] - sq[b])
+
+    def tstat(a, b):
+        if (a, b) not in tstats:
+            tstats[(a, b)] = -tstats[(b, a)] if (b, a) in tstats else test(sq[a] - sq[b])
+        return tstats[(a, b)]
+
+    out = dict(rmse)
+    lo2, hi2 = t(df=n).ppf(0.025), t(df=n).ppf(0.975)
+    if reference is not None:
+        for m in models:
+            if m != reference:
+                ts = tstat(m, reference)
+                out[f's {m}'] = float((ts > hi2) or (ts < lo2))
+    if len(models) > 1:
+        best, runner = sorted(models, key=lambda m: rmse[m])[:2]
+        out['s Best'] = float(tstat(best, runner) < t(df=n).ppf(0.05))
+    return pd.Series(out, dtype=float)
+
+
+def rmse_table(fields, quant=None, greater=True, reference=config.DEFAULT_REFERENCE,
+               regions=None, verbose=True, **kwargs):
+    """rmse_region for every region -> DataFrame (rows = regions). Replaces RMSE_all()."""
+    regions = list(config.REGIONS if regions is None else regions)
+    rows = {}
+    for r in regions:
+        t0 = time.perf_counter()
+        rows[r] = rmse_region(fields.region(r), quant=quant, greater=greater, reference=reference, **kwargs)
+        if verbose:
+            print(f'    RMSE {fields.var} {fields.lead_days}d q={quant}: {r} ({_duration(time.perf_counter() - t0)})',
+                  flush=True)
+    return pd.DataFrame(rows).T[list(rows[regions[0]].index)]
+
+
+#%% Grid-point RMSE
+
+def rmse_point(fields, quant=0.95, greater=True, reference=config.DEFAULT_REFERENCE, along_lat=False,
+               score_truth='era5', select_by=None, robust=True):
+    """RMSE at every grid point over the times beyond that point's own quantile.
+
+    reference given: the non-reference models are merged into 'ML' (at each point, the one with
+                     the lowest RMSE), and ML is compared with the reference.
+    reference None:  all models are compared; the best and runner-up at each point are reported.
+    along_lat=True:  RMSE per latitude instead (as % difference from the reference when given),
+                     no tests.
+
+    Returns one row per grid point: Latitude, Longitude (-180..180), t_stat (best minus
+    runner-up, errors clustered by time; only if robust), Model (best), RMSE_best_model,
+    RMSE_second_best_model. Replaces RMSE_point_global().
+    """
+    models = fields.models
+    if reference is not None and reference not in models:
+        raise ValueError(f'reference {reference!r} not among the models {models}')
+
+    sel = fields.truths['era5'] if select_by is None else fields.forecasts[select_by]
+    thr = (xr.DataArray(sel, dims=('time', 'longitude', 'latitude')).chunk(dict(time=-1))
+           .quantile(quant, dim='time').values)
+    keep = (sel >= thr) if greater else (sel <= thr)
+    keep = keep.ravel()
+
+    obs = fields.truths[score_truth].ravel()[keep]
+    lon = fields.flat_lon()[keep]
+    samples = pd.DataFrame({'Latitude': fields.flat_lat()[keep],
+                            'Longitude': np.where(lon > 180, lon - 360, lon),
+                            'Time': fields.flat_time()[keep]})
+    for m in models:
+        samples[m] = (fields.forecasts[m].ravel()[keep] - obs) ** 2
+
+    keys = ['Latitude'] if along_lat else ['Latitude', 'Longitude']
+    # np.mean per group (float32, as in the original code) rather than groupby().mean(), so the
+    # RMSEs, and therefore near-ties between models, are bit-identical to earlier results
+    grouped = samples.groupby(keys)
+    rmse = pd.DataFrame({m: grouped[m].apply(lambda x: np.sqrt(np.mean(x))) for m in models}).reset_index()
+
+    if along_lat:
+        if reference is not None:
+            for m in models:
+                if m != reference:
+                    rmse[m] = (rmse[m] - rmse[reference]) * 100 / rmse[reference]
+            rmse = rmse.drop(columns=[reference])
+        return rmse.melt(id_vars='Latitude', var_name='Model')
+
+    if reference is not None:
+        others = [m for m in models if m != reference]
+        best_other = rmse[others].values.argmin(axis=1)
+        rmse['ML'] = rmse[others].min(axis=1)
+        # per sample: squared error of the model that is best at that sample's grid point
+        point_best = pd.Series(best_other, index=pd.MultiIndex.from_frame(rmse[['Latitude', 'Longitude']]))
+        idx = point_best.reindex(pd.MultiIndex.from_frame(samples[['Latitude', 'Longitude']])).values
+        samples['ML'] = samples[others].values[np.arange(len(samples)), idx]
+        cols = [reference, 'ML']
     else:
-    
-        return theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2
-
-
-
-def write_data (dat, operational_comp=True):
-    ### add .to_array() to fetch the variable
-    theoretical=dat[0].to_array().values.flatten()
-    HRES_truth=dat[1].to_array().values.flatten()
-    nwp_det=dat[2].to_array().values.flatten()
-    AI_det_1=dat[3].values.flatten()
-    AI_det_2=dat[4].to_array().values.flatten()
-    if operational_comp==False:
-        AI_det_3=dat[5].to_array().values.flatten()
-        
-    if operational_comp==False:
-        return theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3
-    else:
-        return theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2
-
-    
-
-def prep_all (theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=None, days_ahead=5, operational_comp=True):
-    
-
-    
-    
-    deltatime=days_ahead-1
-    operational_comp=operational_comp
-    start_theoretical= datetime(2020, 1, 1+deltatime+1, 00, 00, 00)
-    end_theoretical=datetime(2020, 12, 16+deltatime+1, 12, 00, 00)
-    
-    theoretical=theoretical.sel( time=slice(start_theoretical,end_theoretical))
-    HRES_truth=HRES_truth.sel( time=slice(start_theoretical,end_theoretical))
-
-    nwp_det = nwp_det.isel(prediction_timedelta = deltatime)
-    AI_det_1 = AI_det_1.sel(prediction_timedelta = 72)
-    AI_det_2 = AI_det_2.isel(prediction_timedelta = deltatime)
-    if operational_comp==False:
-        AI_det_3 = AI_det_3.isel(prediction_timedelta = deltatime)
-
-    dat_NH_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=20,
-                             upper_latitude=91)
-    dat_mem_NH_oper=write_data(dat_NH_oper, operational_comp=operational_comp)
-
-    dat_SH_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=-91,
-                             upper_latitude=-20)
-    dat_mem_SH_oper=write_data(dat_SH_oper, operational_comp=operational_comp)
-
-    dat_tropics_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=-20,
-                             upper_latitude=20)
-    dat_mem_tropics_oper=write_data(dat_tropics_oper, operational_comp=operational_comp)
-
-    dat_EXTRA_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=20,
-                             upper_latitude=-20)
-    dat_mem_EXTRA_oper=write_data(dat_EXTRA_oper, operational_comp=operational_comp)
-
-    dat_ARC_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=60,
-                             upper_latitude=91)
-    dat_mem_ARC_oper=write_data(dat_ARC_oper, operational_comp=operational_comp)
-
-    dat_ANT_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=-91,
-                             upper_latitude=-60)
-    dat_mem_ANT_oper=write_data(dat_ANT_oper, operational_comp=operational_comp)
-
-
-    dat_EU_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=35,
-                             upper_latitude=75,lower_longitude=347.5, upper_longitude=42.5)
-    dat_mem_EU_oper=write_data(dat_EU_oper, operational_comp=operational_comp)
-
-    dat_NAM_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=25,
-                             upper_latitude=60,lower_longitude=240, upper_longitude=285)
-    dat_mem_NAM_oper=write_data(dat_NAM_oper, operational_comp=operational_comp)
-
-    dat_NAT_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=25,
-                             upper_latitude=60,lower_longitude=290, upper_longitude=340)
-    dat_mem_NAT_oper=write_data(dat_NAT_oper, operational_comp=operational_comp)
-
-    dat_NAP_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=25,
-                             upper_latitude=60,lower_longitude=310, upper_longitude=145)
-    dat_mem_NAP_oper=write_data(dat_NAP_oper, operational_comp=operational_comp)
-
-    dat_EA_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=25,
-                             upper_latitude=60,lower_longitude=102.5, upper_longitude=150)
-    dat_mem_EA_oper=write_data(dat_EA_oper, operational_comp=operational_comp)
-
-    dat_ANZ_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp, lower_latitude=-45,
-                             upper_latitude=-12.5,lower_longitude=120, upper_longitude=175)
-    dat_mem_ANZ_oper=write_data(dat_ANZ_oper, operational_comp=operational_comp)
-
-
-    dat_world_oper=prep_time_loc(theoretical, HRES_truth, nwp_det, AI_det_1, AI_det_2, AI_det_3=AI_det_3, operational_comp=operational_comp)
-    dat_mem_world_oper=write_data(dat_world_oper, operational_comp=operational_comp)
-
-
-    
-    return (dat_NH_oper, dat_mem_NH_oper, dat_SH_oper, dat_mem_SH_oper, dat_tropics_oper, dat_mem_tropics_oper, dat_EXTRA_oper, dat_mem_EXTRA_oper,
-            dat_ARC_oper, dat_mem_ARC_oper, dat_ANT_oper, dat_mem_ANT_oper, dat_EU_oper, dat_mem_EU_oper, dat_NAM_oper, dat_mem_NAM_oper,
-            dat_NAT_oper, dat_mem_NAT_oper, dat_NAP_oper, dat_mem_NAP_oper, dat_EA_oper, dat_mem_EA_oper, dat_ANZ_oper, dat_mem_ANZ_oper, 
-            dat_world_oper, dat_mem_world_oper)
-
-
-    
-    
-#%% RMSE computation
-
-
-
-
-def comp_RMSE_tail(dat, dat_mem, operational_comp, greater, HRES_ground,quant=None, no_hedging=False, robust=True, proper=False):
-#quant defines the quantile-based threshold
-#no_hedging=True when selecting extremes based on IFS HRES fporeacsts, otherwise always false
-#robust=True for using clustered standard errors. Use False only if you need to debug/test out the function
-#proper=True only for the use of consistens scores as in Appendix B. Otheriwse false.
-#Remmber to change the options of the plot functions accordingly
-
-    theoretical=dat_mem[0]
-    if HRES_ground==True:
-        HRES_truth=dat_mem[1]
-    nwp_det=dat_mem[2]
-    AI_det_1=dat_mem[3]
-    AI_det_2=dat_mem[4]
-    if operational_comp==False:
-        AI_det_3=dat_mem[5]
-    
-    cos_weights=np.cos(np.deg2rad(dat[0].latitude))
-    cos_weights=np.tile(cos_weights/np.mean(cos_weights), len(dat[0].time)*len(dat[0].longitude))
-    
-    if robust==True:
-        lat=np.tile(dat[0].latitude, len(dat[0].longitude)*len(dat[0].time))
-        lon=np.tile(np.repeat(dat[0].longitude, len(dat[0].latitude)),len(dat[0].time))
-        time=np.repeat(dat[0].time, len(dat[0].latitude)*len(dat[0].longitude)).values
-
-    if quant==None:
-        
-        variable_quant=theoretical
-        HRES_variable_quant=nwp_det
-        cos_weights_quant=cos_weights
-        
-        if HRES_ground==True:
-             HRES_truth_variable_quant=HRES_truth
-        
-        if operational_comp==False:    
-            pangu_variable_quant=AI_det_1
-            fuxi_variable_quant=AI_det_2
-            graphcast_variable_quant=AI_det_3
-        
-        else:
-            pangu_variable_quant=AI_det_1
-            graphcast_variable_quant=AI_det_2
-        
-    else:
-        if no_hedging==True:
-            
-            if greater==True:
-                 variable_quant=theoretical[nwp_det>np.quantile(nwp_det,quant)]
-                 cos_weights_quant=cos_weights[nwp_det>np.quantile(nwp_det,quant)]
-                 
-                 if robust==True:
-                     lat=lat[nwp_det>np.quantile(nwp_det,quant)]
-                     lon=lon[nwp_det>np.quantile(nwp_det,quant)]
-                     time=time[nwp_det>np.quantile(nwp_det,quant)]
-                     
-                 
-                 if HRES_ground==True:
-                      HRES_truth_variable_quant=HRES_truth[nwp_det>np.quantile(nwp_det,quant)]
-        
-                 HRES_variable_quant=nwp_det[nwp_det>np.quantile(nwp_det,quant)]
-                 
-                 if operational_comp==False:    
-                     pangu_variable_quant=AI_det_1[nwp_det>np.quantile(nwp_det,quant)]
-                     fuxi_variable_quant=AI_det_2[nwp_det>np.quantile(nwp_det,quant)]
-                     graphcast_variable_quant=AI_det_3[nwp_det>np.quantile(nwp_det,quant)]
-                 
-                 else:
-                     pangu_variable_quant=AI_det_1[nwp_det>np.quantile(nwp_det,quant)]
-                     graphcast_variable_quant=AI_det_2[nwp_det>np.quantile(nwp_det,quant)]
-        
-            else:
-                 variable_quant=theoretical[nwp_det<np.quantile(nwp_det,quant)]
-                 cos_weights_quant=cos_weights[nwp_det<np.quantile(nwp_det,quant)]
-                 
-                 if robust==True:
-                     lat=lat[nwp_det<np.quantile(nwp_det,quant)]
-                     lon=lon[nwp_det<np.quantile(nwp_det,quant)]
-                     time=time[nwp_det<np.quantile(nwp_det,quant)]
-                 
-        
-                 if HRES_ground==True:
-                      HRES_truth_variable_quant=HRES_truth[nwp_det<np.quantile(nwp_det,quant)]
-        
-                 HRES_variable_quant=nwp_det[nwp_det<np.quantile(nwp_det,quant)]
-                 
-                 if operational_comp==False: 
-                     pangu_variable_quant=AI_det_1[nwp_det<np.quantile(nwp_det,quant)]
-                     fuxi_variable_quant=AI_det_2[nwp_det<np.quantile(nwp_det,quant)]
-                     graphcast_variable_quant=AI_det_3[nwp_det<np.quantile(nwp_det,quant)]
-                 else:
-                     pangu_variable_quant=AI_det_1[nwp_det<np.quantile(nwp_det,quant)]
-                     graphcast_variable_quant=AI_det_2[nwp_det<np.quantile(nwp_det,quant)]
-                     
-        else:
-            if greater==True:
-                 variable_quant=theoretical[theoretical>np.quantile(theoretical,quant)]
-                 cos_weights_quant=cos_weights[theoretical>np.quantile(theoretical,quant)]
-                 
-                 if robust==True:
-                     lat=lat[theoretical>np.quantile(theoretical,quant)]
-                     lon=lon[theoretical>np.quantile(theoretical,quant)]
-                     time=time[theoretical>np.quantile(theoretical,quant)]
-                     
-                 
-                 if HRES_ground==True:
-                      HRES_truth_variable_quant=HRES_truth[theoretical>np.quantile(theoretical,quant)]
-        
-                 HRES_variable_quant=nwp_det[theoretical>np.quantile(theoretical,quant)]
-                 
-                 if operational_comp==False:    
-                     pangu_variable_quant=AI_det_1[theoretical>np.quantile(theoretical,quant)]
-                     fuxi_variable_quant=AI_det_2[theoretical>np.quantile(theoretical,quant)]
-                     graphcast_variable_quant=AI_det_3[theoretical>np.quantile(theoretical,quant)]
-                 
-                 else:
-                     pangu_variable_quant=AI_det_1[theoretical>np.quantile(theoretical,quant)]
-                     graphcast_variable_quant=AI_det_2[theoretical>np.quantile(theoretical,quant)]
-        
-            else:
-                 variable_quant=theoretical[theoretical<np.quantile(theoretical,quant)]
-                 cos_weights_quant=cos_weights[theoretical<np.quantile(theoretical,quant)]
-                 
-                 if robust==True:
-                     lat=lat[theoretical<np.quantile(theoretical,quant)]
-                     lon=lon[theoretical<np.quantile(theoretical,quant)]
-                     time=time[theoretical<np.quantile(theoretical,quant)]
-                 
-        
-                 if HRES_ground==True:
-                      HRES_truth_variable_quant=HRES_truth[theoretical<np.quantile(theoretical,quant)]
-                 HRES_variable_quant=nwp_det[theoretical<np.quantile(theoretical,quant)]
-                 
-                 if operational_comp==False: 
-                     pangu_variable_quant=AI_det_1[theoretical<np.quantile(theoretical,quant)]
-                     fuxi_variable_quant=AI_det_2[theoretical<np.quantile(theoretical,quant)]
-                     graphcast_variable_quant=AI_det_3[theoretical<np.quantile(theoretical,quant)]
-                 else:
-                     pangu_variable_quant=AI_det_1[theoretical<np.quantile(theoretical,quant)]
-                     graphcast_variable_quant=AI_det_2[theoretical<np.quantile(theoretical,quant)]
-
-    if operational_comp==False:
-        
-        if HRES_ground==True:
-            
-            sq_err_HRES=(HRES_variable_quant-HRES_truth_variable_quant)**2
-            
-            RMSE_tail_HRES=(sum(cos_weights_quant*(HRES_variable_quant-HRES_truth_variable_quant)**2)/len(variable_quant))**(1/2)
-        else:
-            sq_err_HRES=(HRES_variable_quant-variable_quant)**2
-            RMSE_tail_HRES=(sum(cos_weights_quant*(HRES_variable_quant-variable_quant)**2)/len(variable_quant))**(1/2)
-            
-        sq_err_pangu=(pangu_variable_quant-variable_quant)**2
-        sq_err_graphcast=(graphcast_variable_quant-variable_quant)**2
-        sq_err_fuxi=(fuxi_variable_quant-variable_quant)**2 
-        RMSE_tail_pangu=(sum(cos_weights_quant*(pangu_variable_quant-variable_quant)**2)/len(variable_quant))**(1/2)
-        RMSE_tail_graphcast=(sum(cos_weights_quant*(graphcast_variable_quant-variable_quant)**2)/len(variable_quant))**(1/2)
-        RMSE_tail_fuxi=(sum(cos_weights_quant*(fuxi_variable_quant-variable_quant)**2)/len(variable_quant))**(1/2)
-        
-         
-        # Significance test vs HRES
-
-
-        diff_pangu=sq_err_pangu-sq_err_HRES
-        diff_graphcast=sq_err_graphcast-sq_err_HRES
-        diff_fuxi=sq_err_fuxi-sq_err_HRES
-            
-        dat_pangu = pd.DataFrame({
-        'Latitude': lat,
-        'Longitude': lon,
-        'Time':time,
-        'Predicted': diff_pangu
-        })
-        
-        dat_pangu['Latlon']=round(dat_pangu['Latitude'],2).astype(str)+round(dat_pangu['Longitude'],2).astype(str)
-        
-        #dat_pangu=pd.get_dummies(dat_pangu, columns=['Model'])
-
-        model_cluster_pangu = lm.PanelOLS.from_formula(
-          formula=("Predicted ~ 1"),
-          data=dat_pangu.set_index(["Latlon", "Time"]),
-        ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-
-        test_st_pangu=model_cluster_pangu.tstats
-        
-        
-        del dat_pangu, model_cluster_pangu
-        
-        dat_graphcast = pd.DataFrame({
-        'Latitude': lat,
-        'Longitude': lon,
-        'Time':time,
-        'Predicted': diff_graphcast
-        })
-        
-        dat_graphcast['Latlon']=round(dat_graphcast['Latitude'],2).astype(str)+round(dat_graphcast['Longitude'],2).astype(str)
-
-        model_cluster_graphcast = lm.PanelOLS.from_formula(
-          formula=("Predicted ~ 1"),
-          data=dat_graphcast.set_index(["Latlon", "Time"]),
-        ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-
-        test_st_graphcast=model_cluster_graphcast.tstats
-        
-        del dat_graphcast, model_cluster_graphcast
-        
-        
-        dat_fuxi = pd.DataFrame({
-        'Latitude': lat,
-        'Longitude': lon,
-        'Time':time,
-        'Predicted': diff_fuxi
-        })
-        
-        dat_fuxi['Latlon']=round(dat_fuxi['Latitude'],2).astype(str)+round(dat_fuxi['Longitude'],2).astype(str)
-
-        model_cluster_fuxi = lm.PanelOLS.from_formula(
-          formula=("Predicted ~ 1"),
-          data=dat_fuxi.set_index(["Latlon", "Time"]),
-        ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-
-        test_st_fuxi=model_cluster_fuxi.tstats
-        
-        del dat_fuxi, model_cluster_fuxi
-            
-                
-        threshold_low=t(df=len(variable_quant)).ppf((0.025))
-        threshold_high=t(df=len(variable_quant)).ppf((0.975))
-        
-        significant_pangu= np.where((test_st_pangu > threshold_high) | (test_st_pangu < threshold_low),1,0)
-        significant_graphcast= np.where((test_st_graphcast > threshold_high) | (test_st_graphcast < threshold_low),1,0)
-        significant_fuxi= np.where((test_st_fuxi > threshold_high) | (test_st_fuxi < threshold_low),1,0)
-        
-
-        
-        #Best model significance test
-        
-        
-        threshold_low_one=t(df=len(variable_quant)).ppf((0.05))
-
-        
-        if ((RMSE_tail_pangu<RMSE_tail_HRES) and (RMSE_tail_pangu<RMSE_tail_graphcast) and (RMSE_tail_pangu<RMSE_tail_fuxi) ):
-            
-            if ((RMSE_tail_graphcast<RMSE_tail_HRES) and (RMSE_tail_graphcast<RMSE_tail_fuxi)):
-            
-                diff_pangu_graphcast=sq_err_pangu-sq_err_graphcast
-                
-                dat_pangu_graphcast = pd.DataFrame({
-                'Latitude': lat,
-                'Longitude': lon,
-                'Time': time,
-                'Predicted': diff_pangu_graphcast
-                })
-                
-                dat_pangu_graphcast['Latlon']=round(dat_pangu_graphcast['Latitude'],2).astype(str)+round(dat_pangu_graphcast['Longitude'],2).astype(str)
-
-                model_cluster_pangu_graphcast = lm.PanelOLS.from_formula(
-                  formula=("Predicted ~ 1"),
-                  data=dat_pangu_graphcast.set_index(["Latlon", "Time"]),
-                ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-                test_st_pangu_graphcast=model_cluster_pangu_graphcast.tstats # took out index for one variable
-                
-                del dat_pangu_graphcast, model_cluster_pangu_graphcast
-
-                significant_best=np.where((test_st_pangu_graphcast < threshold_low_one),1,0)
-                
-            elif ((RMSE_tail_fuxi<RMSE_tail_HRES) and (RMSE_tail_fuxi<RMSE_tail_graphcast)):
-            
-                diff_pangu_fuxi=sq_err_pangu-sq_err_fuxi
-                
-                dat_pangu_fuxi = pd.DataFrame({
-                'Latitude': lat,
-                'Longitude': lon,
-                'Time': time,
-                'Predicted': diff_pangu_fuxi
-                })
-                
-                dat_pangu_fuxi['Latlon']=round(dat_pangu_fuxi['Latitude'],2).astype(str)+round(dat_pangu_fuxi['Longitude'],2).astype(str)
-                
-
-                model_cluster_pangu_fuxi = lm.PanelOLS.from_formula(
-                  formula=("Predicted ~ 1"),
-                  data=dat_pangu_fuxi.set_index(["Latlon", "Time"]),
-                ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-                test_st_pangu_fuxi=model_cluster_pangu_fuxi.tstats
-                
-                del dat_pangu_fuxi, model_cluster_pangu_fuxi
-                
-                significant_best=np.where((test_st_pangu_fuxi < threshold_low_one),1,0)
-                
-            else:
-                    
-                significant_best=np.where((test_st_pangu < threshold_low_one),1,0)
-                
-        elif ((RMSE_tail_graphcast<RMSE_tail_HRES) and (RMSE_tail_graphcast<RMSE_tail_pangu) and (RMSE_tail_graphcast<RMSE_tail_fuxi)):
-            
-            if ((RMSE_tail_pangu<RMSE_tail_HRES) and (RMSE_tail_pangu<RMSE_tail_fuxi)):
-            
-                diff_graphcast_pangu=sq_err_graphcast-sq_err_pangu
-                
-                dat_graphcast_pangu = pd.DataFrame({
-                'Latitude': lat,
-                'Longitude': lon,
-                'Time': time,
-                'Predicted': diff_graphcast_pangu
-                })
-                
-                dat_graphcast_pangu['Latlon']=round(dat_graphcast_pangu['Latitude'],2).astype(str)+round(dat_graphcast_pangu['Longitude'],2).astype(str)
-                
-
-                model_cluster_graphcast_pangu = lm.PanelOLS.from_formula(
-                  formula=("Predicted ~ 1"),
-                  data=dat_graphcast_pangu.set_index(["Latlon", "Time"]),
-                ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-                test_st_graphcast_pangu=model_cluster_graphcast_pangu.tstats
-                
-                del dat_graphcast_pangu, model_cluster_graphcast_pangu
-                
-                significant_best=np.where((test_st_graphcast_pangu < threshold_low_one),1,0)
-                
-            elif ((RMSE_tail_fuxi<RMSE_tail_HRES) and (RMSE_tail_fuxi<RMSE_tail_pangu)):
-                
-                diff_graphcast_fuxi=sq_err_graphcast-sq_err_fuxi
-                
-                dat_graphcast_fuxi = pd.DataFrame({
-                'Latitude': lat,
-                'Longitude': lon,
-                'Time': time,
-                'Predicted': diff_graphcast_fuxi
-                })
-                
-                dat_graphcast_fuxi['Latlon']=round(dat_graphcast_fuxi['Latitude'],2).astype(str)+round(dat_graphcast_fuxi['Longitude'],2).astype(str)
-
-                model_cluster_graphcast_fuxi = lm.PanelOLS.from_formula(
-                  formula=("Predicted ~ 1"),
-                  data=dat_graphcast_fuxi.set_index(["Latlon", "Time"]),
-                ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-                test_st_graphcast_fuxi=model_cluster_graphcast_fuxi.tstats
-                
-                del dat_graphcast_fuxi, model_cluster_graphcast_fuxi
-                
-                significant_best=np.where((test_st_graphcast_fuxi < threshold_low_one),1,0)
-                
-            else:
-                    
-                significant_best=np.where((test_st_graphcast < threshold_low_one),1,0)
-                
-                
-        elif ((RMSE_tail_fuxi<RMSE_tail_HRES) and (RMSE_tail_fuxi<RMSE_tail_pangu) and (RMSE_tail_fuxi<RMSE_tail_graphcast)):
-            
-            if ((RMSE_tail_pangu<RMSE_tail_HRES) and (RMSE_tail_pangu<RMSE_tail_graphcast)):
-            
-                diff_fuxi_pangu=sq_err_fuxi-sq_err_pangu
-                
-                dat_fuxi_pangu = pd.DataFrame({
-                'Latitude': lat,
-                'Longitude': lon,
-                'Time': time,
-                'Predicted': diff_fuxi_pangu
-                })
-                
-                dat_fuxi_pangu['Latlon']=round(dat_fuxi_pangu['Latitude'],2).astype(str)+round(dat_fuxi_pangu['Longitude'],2).astype(str)
-
-                model_cluster_fuxi_pangu = lm.PanelOLS.from_formula(
-                  formula=("Predicted ~ 1"),
-                  data=dat_fuxi_pangu.set_index(["Latlon", "Time"]),
-                ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-                test_st_fuxi_pangu=model_cluster_fuxi_pangu.tstats
-                
-                del dat_fuxi_pangu, model_cluster_fuxi_pangu
-                
-                significant_best=np.where((test_st_fuxi_pangu < threshold_low_one),1,0)
-                
-            elif ((RMSE_tail_graphcast<RMSE_tail_HRES) and (RMSE_tail_graphcast<RMSE_tail_pangu)):
-                
-                diff_fuxi_graphcast=sq_err_fuxi-sq_err_graphcast
-                
-                dat_fuxi_graphcast = pd.DataFrame({
-                'Latitude': lat,
-                'Longitude': lon,
-                'Time': time,
-                'Predicted': diff_fuxi_graphcast
-                })
-                
-                dat_fuxi_graphcast['Latlon']=round(dat_fuxi_graphcast['Latitude'],2).astype(str)+round(dat_fuxi_graphcast['Longitude'],2).astype(str)
-
-                model_cluster_fuxi_graphcast = lm.PanelOLS.from_formula(
-                  formula=("Predicted ~ 1"),
-                  data=dat_fuxi_graphcast.set_index(["Latlon", "Time"]),
-                ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-                test_st_fuxi_graphcast=model_cluster_fuxi_graphcast.tstats
-                
-                del dat_fuxi_graphcast, model_cluster_fuxi_graphcast
-                
-                significant_best=np.where((test_st_fuxi_graphcast < threshold_low_one),1,0)
-                
-            else:
-                    
-                significant_best=np.where((test_st_fuxi < threshold_low_one),1,0)
-                
-            
-        else: 
-            
-            if ((RMSE_tail_pangu<RMSE_tail_graphcast) and (RMSE_tail_pangu<RMSE_tail_fuxi)) : 
-                
-                significant_best=np.where(((-test_st_pangu) < threshold_low_one),1,0)
-                
-            elif ((RMSE_tail_graphcast <RMSE_tail_pangu) and (RMSE_tail_graphcast<RMSE_tail_fuxi)):
-                
-                significant_best=np.where(((-test_st_graphcast) < threshold_low_one),1,0)
-                
-            else:
-                significant_best=np.where(((-test_st_fuxi) < threshold_low_one),1,0)
-                
-        
-        return RMSE_tail_HRES, RMSE_tail_pangu, RMSE_tail_fuxi, RMSE_tail_graphcast, np.asarray(significant_pangu).item(), np.asarray(significant_fuxi).item(), np.asarray(significant_graphcast).item(), np.asarray(significant_best).item()
-        
-    else:
-
-
-        ###########################################################################
-        # IF OPERATIONAL == TRUE
-        ###########################################################################
-
-        if HRES_ground==True:
-            
-            sq_err_HRES=(HRES_variable_quant-HRES_truth_variable_quant)**2
-            sq_err_pangu=(pangu_variable_quant-HRES_truth_variable_quant)**2
-            sq_err_graphcast=(graphcast_variable_quant-HRES_truth_variable_quant)**2
-            
-            RMSE_tail_HRES=(sum(cos_weights_quant*(HRES_variable_quant-HRES_truth_variable_quant)**2)/len(variable_quant))**(1/2)
-            RMSE_tail_pangu=(sum(cos_weights_quant*(pangu_variable_quant-HRES_truth_variable_quant)**2)/len(variable_quant))**(1/2)
-            RMSE_tail_graphcast=(sum(cos_weights_quant*(graphcast_variable_quant-HRES_truth_variable_quant)**2)/len(variable_quant))**(1/2)
-            
-        else:
-            
-            sq_err_HRES=(HRES_variable_quant-variable_quant)**2
-            sq_err_pangu=(pangu_variable_quant-variable_quant)**2
-            sq_err_graphcast=(graphcast_variable_quant-variable_quant)**2
-            
-            RMSE_tail_HRES=(sum(cos_weights_quant*(HRES_variable_quant-variable_quant)**2)/len(variable_quant))**(1/2)
-            RMSE_tail_pangu=(sum(cos_weights_quant*(pangu_variable_quant-variable_quant)**2)/len(variable_quant))**(1/2)
-            RMSE_tail_graphcast=(sum(cos_weights_quant*(graphcast_variable_quant-variable_quant)**2)/len(variable_quant))**(1/2)
-            
-            if proper==True:
-                
-                a_cut=np.quantile(theoretical,quant)
-                first_term=sum(cos_weights[theoretical>a_cut]*(theoretical[theoretical>a_cut]-a_cut)**2)/len(theoretical)
-                
-                second_term_HRES=sum(cos_weights[nwp_det>a_cut]*(nwp_det[nwp_det>a_cut]-a_cut)**2)/len(theoretical)
-                third_term_HRES=sum(2*cos_weights[nwp_det>a_cut]*(theoretical[nwp_det>a_cut]-nwp_det[nwp_det>a_cut])*(nwp_det[nwp_det>a_cut]-a_cut))/len(theoretical)
-                
-                second_term_pangu=sum(cos_weights[AI_det_1>a_cut]*(AI_det_1[AI_det_1>a_cut]-a_cut)**2)/len(theoretical)
-                third_term_pangu=sum(2*cos_weights[AI_det_1>a_cut]*(theoretical[AI_det_1>a_cut]-AI_det_1[AI_det_1>a_cut])*(AI_det_1[AI_det_1>a_cut]-a_cut))/len(theoretical)
-                
-                second_term_graphcast=sum(cos_weights[AI_det_2>a_cut]*(AI_det_2[AI_det_2>a_cut]-a_cut)**2)/len(theoretical)
-                third_term_graphcast=sum(2*cos_weights[AI_det_2>a_cut]*(theoretical[AI_det_2>a_cut]-AI_det_2[AI_det_2>a_cut])*(AI_det_2[AI_det_2>a_cut]-a_cut))/len(theoretical)
-                
-                S2_HRES=(first_term-second_term_HRES-third_term_HRES)
-                S2_pangu=(first_term-second_term_pangu-third_term_pangu)
-                S2_graphcast=(first_term-second_term_graphcast-third_term_graphcast)
-                
-                MSE_HRES=sum(cos_weights*(nwp_det-theoretical)**2)/len(theoretical)
-                MSE_pangu=sum(cos_weights*(AI_det_1-theoretical)**2)/len(theoretical)
-                MSE_graphcast=sum(cos_weights*(AI_det_2-theoretical)**2)/len(theoretical)
-                
-                S1_HRES=MSE_HRES-S2_HRES
-                S1_pangu=MSE_pangu-S2_pangu
-                S1_graphcast=MSE_graphcast-S2_graphcast
-                
-                if greater==True:
-                
-                    return S2_HRES, S2_pangu, S2_graphcast
-                
-                else:
-                    return S1_HRES, S1_pangu, S1_graphcast
-
-        # Significance test vs HRES
-
-        diff_pangu=sq_err_pangu-sq_err_HRES
-        diff_graphcast=sq_err_graphcast-sq_err_HRES
-        
-        if robust == False:
-        
-            var_cos_diff_pangu=(sum(cos_weights_quant*(diff_pangu-np.mean(diff_pangu))**2))/(len(diff_pangu)-1)
-            var_cos_diff_graphcast=(sum(cos_weights_quant*(diff_graphcast-np.mean(diff_graphcast))**2))/(len(diff_graphcast)-1)
-            
-            mean_cos_diff_pangu=np.mean(cos_weights_quant*diff_pangu)
-            mean_cos_diff_graphcast=np.mean(cos_weights_quant*diff_graphcast)
-            
-            test_st_pangu=(mean_cos_diff_pangu*len(diff_pangu)**(1/2))/(var_cos_diff_pangu)**(1/2)
-            test_st_graphcast=(mean_cos_diff_graphcast*len(diff_graphcast)**(1/2))/(var_cos_diff_graphcast)**(1/2)
-            
-        else:
-            dat_pangu = pd.DataFrame({
-            'Latitude': lat,
-            'Longitude': lon,
-            'Time':time,
-            'Predicted': diff_pangu
-            })
-            
-            dat_pangu['Latlon']=round(dat_pangu['Latitude'],2).astype(str)+round(dat_pangu['Longitude'],2).astype(str)
-            model_cluster_pangu = lm.PanelOLS.from_formula(
-              formula=("Predicted ~ 1"),
-              data=dat_pangu.set_index(["Latlon", "Time"]),
-            ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-            test_st_pangu=model_cluster_pangu.tstats # took out index for one variable
-            
-            
-            del dat_pangu, model_cluster_pangu
-            
-            
-            dat_graphcast = pd.DataFrame({
-            'Latitude': lat,
-            'Longitude': lon,
-            'Time':time,
-            'Predicted': diff_graphcast
-            })
-            
-            dat_graphcast['Latlon']=round(dat_graphcast['Latitude'],2).astype(str)+round(dat_graphcast['Longitude'],2).astype(str)
-
-            model_cluster_graphcast = lm.PanelOLS.from_formula(
-              formula=("Predicted ~ 1"),
-              data=dat_graphcast.set_index(["Latlon", "Time"]),
-            ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-            test_st_graphcast=model_cluster_graphcast.tstats # took out index for one variable
-            
-            del dat_graphcast, model_cluster_graphcast
-            
-                
-        threshold_low=t(df=len(variable_quant)).ppf((0.025))
-        threshold_high=t(df=len(variable_quant)).ppf((0.975))
-        
-        significant_pangu= np.where((test_st_pangu > threshold_high) | (test_st_pangu < threshold_low),1,0)
-        significant_graphcast= np.where((test_st_graphcast > threshold_high) | (test_st_graphcast < threshold_low),1,0)
-        
-        # Best model significance test
-        
-        threshold_low_one=t(df=len(variable_quant)).ppf((0.05))
-        
-        if ((RMSE_tail_pangu<RMSE_tail_HRES) and (RMSE_tail_pangu<RMSE_tail_graphcast)):
-            
-            if (RMSE_tail_graphcast<RMSE_tail_HRES):
-                
-                diff_pangu_graphcast=sq_err_pangu-sq_err_graphcast
-            
-                if robust==False:
-                    
-                    var_cos_diff_pangu_graphcast=(sum(cos_weights_quant*(diff_pangu_graphcast-np.mean(diff_pangu_graphcast))**2))/(len(diff_pangu_graphcast)-1)
-                    
-                    mean_cos_diff_pangu_graphcast=np.mean(cos_weights_quant*diff_pangu_graphcast)
-                    
-                    test_st_pangu_graphcast=(mean_cos_diff_pangu_graphcast*len(diff_pangu_graphcast)**(1/2))/(var_cos_diff_pangu_graphcast)**(1/2)
-                    
-                else: 
-                     
-                        dat_pangu_graphcast = pd.DataFrame({
-                        'Latitude': lat,
-                        'Longitude': lon,
-                        'Time': time,
-                        'Predicted': diff_pangu_graphcast
-                        })
-                        
-                        dat_pangu_graphcast['Latlon']=round(dat_pangu_graphcast['Latitude'],2).astype(str)+round(dat_pangu_graphcast['Longitude'],2).astype(str)
-
-                        model_cluster_pangu_graphcast = lm.PanelOLS.from_formula(
-                          formula=("Predicted ~ 1"),
-                          data=dat_pangu_graphcast.set_index(["Latlon", "Time"]),
-                        ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-                        test_st_pangu_graphcast=model_cluster_pangu_graphcast.tstats
-                        
-                        del dat_pangu_graphcast, model_cluster_pangu_graphcast
-
-                significant_best=np.where((test_st_pangu_graphcast < threshold_low_one),1,0)
-                
-            else:
-                significant_best=np.where((test_st_pangu < threshold_low_one),1,0)
-                
-        elif ((RMSE_tail_graphcast<RMSE_tail_HRES) and (RMSE_tail_graphcast<RMSE_tail_pangu)):
-            
-            if (RMSE_tail_pangu<RMSE_tail_HRES):
-                
-                diff_graphcast_pangu=sq_err_graphcast-sq_err_pangu
-                
-                if robust==False:
-                    
-                    var_cos_diff_graphcast_pangu=(sum(cos_weights_quant*(diff_graphcast_pangu-np.mean(diff_graphcast_pangu))**2))/(len(diff_graphcast_pangu)-1)
-                    
-                    mean_cos_diff_graphcast_pangu=np.mean(cos_weights_quant*diff_graphcast_pangu)
-                    
-                    test_st_graphcast_pangu=(mean_cos_diff_graphcast_pangu*len(diff_graphcast_pangu)**(1/2))/(var_cos_diff_graphcast_pangu)**(1/2)
-
-                else: 
-                     
-                        dat_graphcast_pangu = pd.DataFrame({
-                        'Latitude': lat,
-                        'Longitude': lon,
-                        'Time': time,
-                        'Predicted': diff_graphcast_pangu
-                        })
-                        
-                        dat_graphcast_pangu['Latlon']=round(dat_graphcast_pangu['Latitude'],2).astype(str)+round(dat_graphcast_pangu['Longitude'],2).astype(str)
-
-                        model_cluster_graphcast_pangu = lm.PanelOLS.from_formula(
-                          formula=("Predicted ~ 1"),
-                          data=dat_graphcast_pangu.set_index(["Latlon", "Time"]),
-                        ).fit(cov_type="clustered", cluster_entity=True, cluster_time=True)
-
-                        test_st_graphcast_pangu=model_cluster_graphcast_pangu.tstats # took out index for one variable
-                        
-                        del dat_graphcast_pangu, model_cluster_graphcast_pangu
-                
-                significant_best=np.where((test_st_graphcast_pangu < threshold_low_one),1,0)
-                
-            else:
-                    
-                significant_best=np.where((test_st_graphcast < threshold_low_one),1,0)
-                
-        else: 
-            
-            if (RMSE_tail_pangu<RMSE_tail_graphcast): 
-                
-                significant_best=np.where(((-test_st_pangu) < threshold_low_one),1,0)
-                
-            else:
-                
-                significant_best=np.where(((-test_st_graphcast) < threshold_low_one),1,0)
-                    
-        return RMSE_tail_HRES, RMSE_tail_pangu, RMSE_tail_graphcast, np.asarray(significant_pangu).item(), np.asarray(significant_graphcast).item(), np.asarray(significant_best).item()
-    
-
-
-def RMSE_all(dat_tot, greater=True, HRES_ground=False, operational_comp=True, no_hedging=False, quant=None, proper=False):
-
-    print('------')
-
-    print('comp RMSE NH')
-    RMSE_NH=comp_RMSE_tail(dat_tot[0], dat_tot[1], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE SH')
-    RMSE_SH=comp_RMSE_tail(dat_tot[2], dat_tot[3], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE tropic')
-    RMSE_tropics=comp_RMSE_tail(dat_tot[4], dat_tot[5], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE extra')
-    RMSE_EXTRA=comp_RMSE_tail(dat_tot[6], dat_tot[7], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE arc')
-    RMSE_ARC=comp_RMSE_tail(dat_tot[8], dat_tot[9], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE ant')
-    RMSE_ANT=comp_RMSE_tail(dat_tot[10], dat_tot[11], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    
-    print('comp RMSE eu')
-    RMSE_EU=comp_RMSE_tail(dat_tot[12], dat_tot[13], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE nam')
-    RMSE_NAM=comp_RMSE_tail(dat_tot[14], dat_tot[15], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE nat')
-    RMSE_NAT=comp_RMSE_tail(dat_tot[16], dat_tot[17], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE nap')
-    RMSE_NAP=comp_RMSE_tail(dat_tot[18], dat_tot[19], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE ea')
-    RMSE_EA=comp_RMSE_tail(dat_tot[20], dat_tot[21], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE anz')
-    RMSE_ANZ=comp_RMSE_tail(dat_tot[22], dat_tot[23], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-    print('comp RMSE all')
-    RMSE=comp_RMSE_tail(dat_tot[24], dat_tot[25], operational_comp=operational_comp, greater=greater, HRES_ground=HRES_ground,quant=quant, no_hedging=no_hedging, proper=proper)
-
-    print('------')
-
-    RMSE=np.array([RMSE_NH, RMSE_SH,RMSE_tropics,RMSE_EXTRA,RMSE_ARC,RMSE_ANT,
-                RMSE_EU,RMSE_NAM,RMSE_NAT,RMSE_NAP,RMSE_EA,RMSE_ANZ, RMSE])
-    
-    if operational_comp==True:
-        
-        if proper==False:
-    
-            RMSE= pd.DataFrame(RMSE, columns=['HRES', 'Pangu','Graphcast', 's Pangu', 's Graphcast', 's Best'], index=['Northern Hemisphere', 'Southern Hemisphere', 'Tropics', 'Extra-Tropics', 'Arctic', 'Antarctic', 
-                                                                              'Europe', 'North America', 'North Atlantic', 'North Pacific', 'East Asia', 'AusNZ', 'Global'])
-        else:
-            
-            RMSE= pd.DataFrame(RMSE, columns=['HRES', 'Pangu','Graphcast'], index=['Northern Hemisphere', 'Southern Hemisphere', 'Tropics', 'Extra-Tropics', 'Arctic', 'Antarctic', 
-                                                                                  'Europe', 'North America', 'North Atlantic', 'North Pacific', 'East Asia', 'AusNZ', 'Global'])
-            
-    else:
-        RMSE= pd.DataFrame(RMSE, columns=['HRES', 'Pangu','Fuxi','Graphcast', 's Pangu', 's Fuxi', 's Graphcast', 's Best'], index=['Northern Hemisphere', 'Southern Hemisphere', 'Tropics', 'Extra-Tropics', 'Arctic', 'Antarctic', 
-                                                                                  'Europe', 'North America', 'North Atlantic', 'North Pacific', 'East Asia', 'AusNZ', 'Global'])
-        
-    return(RMSE)
-
-#%% Plots
-
-
-def plot_tile_depth (var_1, var_3, var_5, var_7, var_10, region, operational_comp=True, text_size_table=30, text_size_axis=28, abbreviation=True, robust=True):
-    #Operational_comp=True when evaluatingsemi-/pre-operational models, False for comparison of reanalysis models
-    
-    if abbreviation==True:
-       d = {'1 d': (var_1.loc[region]).values.squeeze(), '3 d': (var_3.loc[region]).values.squeeze() , '5 d': (var_5.loc[region]).values.squeeze(),
-             '7 d': (var_7.loc[region]).values.squeeze(), '10 d': (var_10.loc[region]).values.squeeze()}
-    else:
-           
-       d = {'1 day': (var_1.loc[region]).values.squeeze(), '3 days': (var_3.loc[region]).values.squeeze() , '5 days': (var_5.loc[region]).values.squeeze(),
-         '7 days': (var_7.loc[region]).values.squeeze(), '10 days': (var_10.loc[region]).values.squeeze()}
-       
-    df = pd.DataFrame(data=d)
-    
-    
-    if robust==True:
-    
-        df.loc[len(df)] = 0
-    
-        df_1=df[:round(len(df)/2)]
-    
-        df_zeros=pd.DataFrame(df.loc[len(df)-1])
-
-        df_2=pd.concat([df_zeros.T,df.iloc[round(len(df)/2):round(len(df)-1),:]])
-
-        if operational_comp==True:
-            df_1.index = ['HRES', 'Pangu', 'Graphcast']
-            df_2.index = ['HRES', 'Pangu', 'Graphcast' ]
-        else:
-            df_1.index = ['HRES', 'Pangu', 'Fuxi','Graphcast']
-            df_2.index = ['HRES', 'Pangu', 'Fuxi','Graphcast' ]
-    
-        diff=(df_1-(df_1[0:1].values.squeeze()))/(df_1[0:1].values.squeeze())*100
-        
-        diff=diff.melt()
-        
-        df_1=((df_1.reset_index()).melt(id_vars='index'))
-        df_2=((df_2.reset_index()).melt(id_vars='index'))
-        
-        df=pd.concat([df_1,df_2],axis=1)
-        
-        df_1=df_1.rename(columns={"index":"Model", "variable":"Days", "value":"RMSE"})
-        
-        df=df_1
-        
-        df['Difference']=diff['value']
-        df['Significance']=(round(df_2['value']).astype('category'))
-        
-        del(df_1,df_2,df_zeros)
-    
-    else:
-        
-        if operational_comp==True:
-            df.index = ['HRES', 'Pangu', 'Graphcast']
-            
-            diff=(df-(df[0:1].values.squeeze()))/(df[0:1].values.squeeze())*100
-            
-            diff=diff.melt()
-            
-            df=((df.reset_index()).melt(id_vars='index'))
-            
-            df=df.rename(columns={"index":"Model", "variable":"Days", "value":"RMSE"})
-            
-            
-            df['Difference']=diff['value']
-            
-        else:
-            df.index = ['HRES', 'Pangu', 'Fuxi','Graphcast']
-            
-    df['RMSE']=round(df['RMSE'], ndigits=2)
-    
-    
-    if (operational_comp==True):
-        df['Model']=(df['Model'].astype('category')).cat.reorder_categories(['Pangu', 'Graphcast', 'HRES'])
-    else: 
-        df['Model']=(df['Model'].astype('category')).cat.reorder_categories(['Fuxi','Pangu', 'Graphcast', 'HRES'])
-        
-    if abbreviation==True:
-        df['Days']=(df['Days'].astype('category')).cat.reorder_categories(['1 d', '3 d', '5 d' , '7 d', '10 d'])
-    else:
-        df['Days']=(df['Days'].astype('category')).cat.reorder_categories(['1 day', '3 days', '5 days' , '7 days', '10 days'])
-    
-    if robust==True:
-        pl=ggplot(df)+\
-            geom_tile(aes(x='Days',y='Model', fill='Difference', color= 'Significance',width=0.9, height=0.9),size=4)+\
-            scale_color_manual(values=["white","black"], guide=False)+\
-            geom_text(aes(x='Days',y='Model',label='RMSE'), color='black', size=text_size_table)+\
-            scale_fill_gradientn(colors=["#0B559F","#2B7BBA","#539ECD","#89BEDC", "#BAD6EB", "#DBE9F6", "#FFFFFF", "#FEDBCC", "#FCAF93", "#FC8161", "#F14E38", "#BD1E1D", "#A91016"],
-                                 values=[0, 0.25,0.4167,0.4583,0.483,0.4916,0.50,0.5087,0.5117,0.5417,0.5833,0.75,1], breaks=[-60,-30, -10, 0, 10, 30, 60], limits=[-60,60], 
-                                 name="% difference in RMSE vs IFS HRES"
-        )+\
-            theme_minimal()+\
-            theme(plot_background=element_rect(fill='white'),
-                  text=element_text(family='Verdana', color= 'black'),
-                  axis_text=element_text(size=text_size_axis),
-                  axis_title=element_text(size=32, face='bold'),
-                  title=element_text(size=44, face='bold', hjust=0),
-                  legend_title=element_text(size=34, face='bold'),
-                  legend_text=element_text(size=28),
-                  legend_key_width=20,
-                  legend_key_height=150,
-                  legend_position='bottom')
-            
-    else:
-        
-        pl=ggplot(df)+\
-            geom_tile(aes(x='Days',y='Model', fill='Difference',width=0.9, height=0.9),size=4,color='white')+\
-            geom_text(aes(x='Days',y='Model',label='RMSE'), color='black', size=text_size_table)+\
-            scale_fill_gradientn(colors=["#0B559F","#2B7BBA","#539ECD","#89BEDC", "#BAD6EB", "#DBE9F6", "#FFFFFF", "#FEDBCC", "#FCAF93", "#FC8161", "#F14E38", "#BD1E1D", "#A91016"],
-                                 values=[0, 0.25,0.4167,0.4583,0.483,0.4916,0.50,0.5087,0.5117,0.5417,0.5833,0.75,1], breaks=[-60,-30, -10, 0, 10, 30, 60], limits=[-60,60], 
-                                 name="% difference vs IFS HRES"
-        )+\
-            theme_minimal()+\
-            theme(plot_background=element_rect(fill='white'),
-                  text=element_text(family='Verdana', color= 'black'),
-                  axis_text=element_text(size=text_size_axis),
-                  axis_title=element_text(size=32, face='bold'),
-                  title=element_text(size=44, face='bold', hjust=0),
-                  legend_title=element_text(size=34, face='bold'),
-                  legend_text=element_text(size=28),
-                  legend_key_width=20,
-                  legend_key_height=150,
-                  legend_position='bottom')
-        
-    return(pl)
-
-def tile_depth_all(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, title_gl, operational_comp=True,robust=True):
-
-    if robust==True: 
-        pl_nh=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='Northern Hemisphere', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Northern Hemisphere')+theme(legend_position='none'))
-        pl_sh=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='Southern Hemisphere', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Southern Hemisphere')+theme(legend_position='none'))
-        pl_tr=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='Tropics', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Tropics')+theme(legend_position='none'))
-        pl_ex=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='Extra-Tropics', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Extra-Tropics')+theme(legend_position='none'))
-        pl_ar=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='Arctic', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Arcitc')+theme(legend_position='none'))
-        pl_an=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='Antarctic', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Antarctic')+theme(legend_position='none'))
-        pl_eu=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='Europe', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Europe')+theme(legend_position='none'))
-        pl_nam=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='North America', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='North America')+theme(legend_position='none'))
-        pl_nat=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='North Atlantic', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='North Atlantic')+theme(legend_position='none'))
-        pl_np=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='North Pacific', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='North Pacific')+theme(legend_position='none'))
-        pl_ea=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='East Asia', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='East Asia')+theme(legend_position='none'))
-        pl_au=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='AusNZ', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='AusNZ')+theme(legend_position='none'))
-        pl_gl=pw.load_ggplot(plot_tile_depth(RMSE_day_1.iloc[:,:-1], RMSE_day_3.iloc[:,:-1], RMSE_day_5.iloc[:,:-1], RMSE_day_7.iloc[:,:-1], RMSE_day_10.iloc[:,:-1], region='Global', operational_comp=operational_comp,robust=robust, text_size_table=40, text_size_axis=30, abbreviation=False)+
-        labs(x= '', y='Global', title=title_gl ))
-        
-    else:
-        
-        pl_nh=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='Northern Hemisphere', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Northern Hemisphere')+theme(legend_position='none'))
-        pl_sh=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='Southern Hemisphere', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Southern Hemisphere')+theme(legend_position='none'))
-        pl_tr=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='Tropics', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Tropics')+theme(legend_position='none'))
-        pl_ex=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='Extra-Tropics', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Extra-Tropics')+theme(legend_position='none'))
-        pl_ar=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='Arctic', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Arcitc')+theme(legend_position='none'))
-        pl_an=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='Antarctic', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Antarctic')+theme(legend_position='none'))
-        pl_eu=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='Europe', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='Europe')+theme(legend_position='none'))
-        pl_nam=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='North America', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='North America')+theme(legend_position='none'))
-        pl_nat=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='North Atlantic', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='North Atlantic')+theme(legend_position='none'))
-        pl_np=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='North Pacific', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='North Pacific')+theme(legend_position='none'))
-        pl_ea=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='East Asia', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='East Asia')+theme(legend_position='none'))
-        pl_au=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='AusNZ', operational_comp=operational_comp,robust=robust)+
-        labs(x= '', y='AusNZ')+theme(legend_position='none'))
-        pl_gl=pw.load_ggplot(plot_tile_depth(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, region='Global', operational_comp=operational_comp,robust=robust, text_size_table=40, text_size_axis=30, abbreviation=False)+
-        labs(x= '', y='Global', title=title_gl ))
-    
-    a=(pl_gl/(pl_nh|pl_sh)/(pl_tr|pl_ex)/(pl_ar|pl_an)/(pl_eu|pl_nam)/(pl_nat|pl_np)/(pl_ea|pl_au))
-
-
-    return(a)
-
-
-
-
-def tile_comp_plot(RMSE_day_1, RMSE_day_3, RMSE_day_5, RMSE_day_7, RMSE_day_10, operational_comp=True):
-    
-    if operational_comp==True:
-        
-        pick_len=3    
-        
-    else: 
-        pick_len=4
-
-    a=pd.melt(((RMSE_day_1.iloc[:, :pick_len]).transpose()).reset_index(), id_vars='index')
-
-    
-    ids=a.groupby('variable', sort=False)['value'].idxmin()
-    
-    RMSE_1_95=(a.iloc[ids]).rename(columns = {'index':'Model', 'variable':'Region', 'value': 'Value'}) 
-    RMSE_1_95['Day_quant']="1 day"
-    
-    RMSE_1_95=pd.concat([RMSE_1_95.reset_index(drop=True),RMSE_day_1.iloc[:,len(RMSE_day_1.columns)-1].reset_index(drop=True)], axis=1)
-    
-    a=pd.melt(((RMSE_day_3.iloc[:, :pick_len]).transpose()).reset_index(), id_vars='index')
-    
-    ids=a.groupby('variable', sort=False)['value'].idxmin()
-    
-    RMSE_3_95=(a.iloc[ids]).rename(columns = {'index':'Model', 'variable':'Region', 'value': 'Value'}) 
-    RMSE_3_95['Day_quant']="3 days"
-    
-    RMSE_3_95=pd.concat([RMSE_3_95.reset_index(drop=True),RMSE_day_3.iloc[:,len(RMSE_day_3.columns)-1].reset_index(drop=True)], axis=1)
-    
-    
-    a=pd.melt(((RMSE_day_5.iloc[:, :pick_len]).transpose()).reset_index(), id_vars='index')
-    
-    ids=a.groupby('variable', sort=False)['value'].idxmin()
-    
-    RMSE_5_95=(a.iloc[ids]).rename(columns = {'index':'Model', 'variable':'Region', 'value': 'Value'}) 
-    RMSE_5_95['Day_quant']="5 days"
-    
-    RMSE_5_95=pd.concat([RMSE_5_95.reset_index(drop=True),RMSE_day_5.iloc[:,len(RMSE_day_5.columns)-1].reset_index(drop=True)], axis=1)
-    
-    
-    a=pd.melt(((RMSE_day_7.iloc[:, :pick_len]).transpose()).reset_index(), id_vars='index')
-    
-    ids=a.groupby('variable', sort=False)['value'].idxmin()
-    
-    RMSE_7_95=(a.iloc[ids]).rename(columns = {'index':'Model', 'variable':'Region', 'value': 'Value'}) 
-    RMSE_7_95['Day_quant']="7 days"
-    
-    a=pd.melt(((RMSE_day_10.iloc[:, :pick_len]).transpose()).reset_index(), id_vars='index')
-    
-    RMSE_7_95=pd.concat([RMSE_7_95.reset_index(drop=True),RMSE_day_7.iloc[:,len(RMSE_day_7.columns)-1].reset_index(drop=True)], axis=1)
-    
-    ids=a.groupby('variable', sort=False)['value'].idxmin()
-    
-    RMSE_10_95=(a.iloc[ids]).rename(columns = {'index':'Model', 'variable':'Region', 'value': 'Value'}) 
-    RMSE_10_95['Day_quant']="10 days"
-    
-    RMSE_10_95=pd.concat([RMSE_10_95.reset_index(drop=True),RMSE_day_10.iloc[:,len(RMSE_day_10.columns)-1].reset_index(drop=True)], axis=1)
-    
-    tr=pd.concat([RMSE_1_95, RMSE_3_95, RMSE_5_95, RMSE_7_95, RMSE_10_95])
-    
-    
-    tr['Region']=(tr['Region'].astype('category')).cat.reorder_categories(['Global', 'AusNZ', 'East Asia' , 'North Pacific', 'North Atlantic', 'North America', 'Europe', 'Antarctic', 'Arctic', 
-                                                                           'Extra-Tropics', 'Tropics', 'Southern Hemisphere', 'Northern Hemisphere'  
-                                                                              ])
-    
-    tr['Day_quant']=(tr['Day_quant'].astype('category')).cat.reorder_categories(['1 day', '3 days', '5 days' , '7 days', '10 days'
-                                                                              ])
-    
-    if operational_comp==True:
-        tr['Model']=pd.Categorical(tr['Model'], categories =['Graphcast','HRES','Pangu'])
-    else:
-        tr['Model']=pd.Categorical(tr['Model'], categories =['Fuxi','Graphcast','HRES','Pangu'])
-        
-    tr['Significance']=tr['s Best']
-    
-    
-    model_colors = {'HRES': '#DDDDDD', 'Pangu': '#40B0A6', 'Fuxi': 'pink', 'Graphcast':'#E1BA6A'}
-    
-    pl=ggplot(tr)+\
-        geom_tile(aes(x='Day_quant',y='Region',fill='Model', color='Significance', width=0.9, height=0.9),size=1.5)+\
-        scale_color_gradientn(colors=["white","black"],breaks=[0.5],drop=False, guide=False)+\
-        scale_fill_manual(values=model_colors, drop=False)+\
-        theme_minimal()+\
-        theme(plot_background=element_rect(fill='white'),
-              text=element_text(family='Verdana'),
-              axis_text=element_text(size=24),
-              axis_title=element_text(size=24, face='bold'),
-              title=element_text(size=28, face='bold'),
-              legend_title=element_text(size=22, face='bold'),
-              legend_text=element_text(size=22),
-              legend_key_size= 50,
-              legend_position='bottom',
-              )+\
-        labs(x= '', y='')
-
-        
-    return(pl)
-
-
-
-def RMSE_point_global(dat, dat_mem, quant=0.95, greater=True, HRES_ground=True, operational_comp=True, fixed_number=False, along_lat=False, title_pl="",ML_vs_IFS=True, no_hedging=False, robust=True,n_df=36):
-  #greate=true when selecting upper quantiles (wind and hot extremes), false for lower quantiles (cold extremes).
-  #HRES-ground=True for using HRES t=0 as ground-truth for IFS HRES forecasts
-  #operational_comp=True when comparing pre-operational models, fasle for renalysis models
-  #fixed_numbers can laways be False. True to take exact same numbers of extremes from each grid-point. Not recently tested.
-  #along_lat to evaluate change in RMSE with Latitude. Used only as an experiment for extra plot during revision.
-  #ML_vs_IFS=True for when comparing best ML/DL model to IFS HRES. False to  compare all the models without significance testing. 
-  #no_hedging=True only when selecting extremes based on IFS HRES forecasts, otheriwse always false.
-  #robust=True for use of clustered standard errors
-  #n_df is just there in case you would like to use other quantiles. It is the number of observations available at each grid point, used to adjust the number of degrees of freedomof the statistical test.
-  
-    
-    theoretical=dat_mem[0]
-    if HRES_ground==True:
-        HRES_truth=dat_mem[1]
-    nwp_det=dat_mem[2]
-    AI_det_1=dat_mem[3]
-    AI_det_2=dat_mem[4]
-    if operational_comp==False:
-        AI_det_3=dat_mem[5]
-        num_pred_models=4
-    else: 
-        num_pred_models=3
-        
-    if no_hedging==True:
-        
-        threshold_nwp=dat[2].chunk(dict(time=-1)).quantile(quant,dim='time').to_array().values.flatten()
-
-        threshold_nwp=np.tile(threshold_nwp, len(dat[0].time))
-        
-    else:
-    
-        threshold_theoretical=dat[0].chunk(dict(time=-1)).quantile(quant,dim='time').to_array().values.flatten()
-
-        threshold_theoretical=np.tile(threshold_theoretical, len(dat[0].time))
-    
-    lat=np.tile(dat[0].latitude, len(dat[0].longitude)*len(dat[0].time))
-    lon=np.tile(np.repeat(dat[0].longitude, len(dat[0].latitude)),len(dat[0].time))
-    time=np.repeat(dat[0].time, len(dat[0].latitude)*len(dat[0].longitude)).values
-    
-    
-    
-
-
-    if fixed_number==True:
-        
-        if no_hedging==True:
-            ind = np.where(nwp_det==threshold_nwp)
-        
-        else:
-            ind = np.where(theoretical==threshold_theoretical)
-            
-        arr_ind= theoretical[ind]
-        un_ind=np.unique(arr_ind, return_index=True)[1]
-        inde=np.delete(ind,un_ind)
-        theoretical=np.delete(theoretical,inde)
-        if no_hedging==True:
-            
-            threshold_nwp=np.delete(threshold_nwp,inde)
-        
-        else:
-            threshold_theoretical=np.delete(threshold_theoretical,inde)
-        
-        nwp_det=np.delete(nwp_det,inde)
-        AI_det_1=np.delete(AI_det_1,inde)
-        AI_det_2=np.delete(AI_det_2,inde)
-        if operational_comp==False:
-            AI_det_3=np.delete(AI_det_3,inde)
-        if HRES_ground==True:
-            HRES_truth=np.delete(HRES_truth,inde)
-        
-        lat=np.delete(lat,inde)
-        lon=np.delete(lon,inde)
-        time=np.delete(time,inde)
-        
-    
-    if no_hedging==True:
-        
-        if greater==True:
-            variable_quant=theoretical[nwp_det>=threshold_nwp]
-            
-            if HRES_ground==True:
-                HRES_truth_variable_quant=HRES_truth[nwp_det>=threshold_nwp]
-
-            HRES_variable_quant=nwp_det[nwp_det>=threshold_nwp]  
-            pangu_variable_quant=AI_det_1[nwp_det>=threshold_nwp]
-            
-            if operational_comp==False:
-                fuxi_variable_quant=AI_det_2[nwp_det>=threshold_nwp]
-                graphcast_variable_quant=AI_det_3[nwp_det>=threshold_nwp]
-            else:
-                graphcast_variable_quant=AI_det_2[nwp_det>=threshold_nwp]
-                
-            lat=lat[nwp_det>=threshold_nwp]
-            lon=lon[nwp_det>=threshold_nwp]
-            time=time[nwp_det>=threshold_nwp]
-           
-             
-        else:
-             variable_quant=theoretical[nwp_det<=threshold_nwp]
-             
-             if HRES_ground==True:
-                HRES_truth_variable_quant=HRES_truth[nwp_det<=threshold_nwp]
-
-             HRES_variable_quant=nwp_det[nwp_det<=threshold_nwp]
-             pangu_variable_quant=AI_det_1[nwp_det<=threshold_nwp]
-             
-             if operational_comp==False:
-                 fuxi_variable_quant=AI_det_2[nwp_det<=threshold_nwp]
-                 graphcast_variable_quant=AI_det_3[nwp_det<=threshold_nwp]
-             else:
-                 graphcast_variable_quant=AI_det_2[nwp_det<=threshold_nwp]
-                 
-             lat=lat[nwp_det<=threshold_nwp]
-             lon=lon[nwp_det<=threshold_nwp]
-             time=time[nwp_det<=threshold_nwp]
-             
-        
-    else:
-            
-        if greater==True:
-            variable_quant=theoretical[theoretical>=threshold_theoretical]
-            
-            if HRES_ground==True:
-                HRES_truth_variable_quant=HRES_truth[theoretical>=threshold_theoretical]
-    
-            HRES_variable_quant=nwp_det[theoretical>=threshold_theoretical]  
-            pangu_variable_quant=AI_det_1[theoretical>=threshold_theoretical]
-            
-            if operational_comp==False:
-                fuxi_variable_quant=AI_det_2[theoretical>=threshold_theoretical]
-                graphcast_variable_quant=AI_det_3[theoretical>=threshold_theoretical]
-            else:
-                graphcast_variable_quant=AI_det_2[theoretical>=threshold_theoretical]
-                
-            lat=lat[theoretical>=threshold_theoretical]
-            lon=lon[theoretical>=threshold_theoretical]
-            time=time[theoretical>=threshold_theoretical]
-           
-             
-        else:
-             variable_quant=theoretical[theoretical<=threshold_theoretical]
-             
-             if HRES_ground==True:
-                HRES_truth_variable_quant=HRES_truth[theoretical<=threshold_theoretical]
-    
-             HRES_variable_quant=nwp_det[theoretical<=threshold_theoretical]
-             pangu_variable_quant=AI_det_1[theoretical<=threshold_theoretical]
-             
-             if operational_comp==False:
-                 fuxi_variable_quant=AI_det_2[theoretical<=threshold_theoretical]
-                 graphcast_variable_quant=AI_det_3[theoretical<=threshold_theoretical]
-             else:
-                 graphcast_variable_quant=AI_det_2[theoretical<=threshold_theoretical]
-                 
-             lat=lat[theoretical<=threshold_theoretical]
-             lon=lon[theoretical<=threshold_theoretical]
-             time=time[theoretical<=threshold_theoretical]
-             
-        
-
-    if operational_comp==False:
-        if HRES_ground==True:
-            sq_diff_HRES=(HRES_variable_quant-HRES_truth_variable_quant)**2
-        else:
-            sq_diff_HRES=(HRES_variable_quant-variable_quant)**2
-
-        sq_diff_pangu=(pangu_variable_quant-variable_quant)**2
-        sq_diff_fuxi=(fuxi_variable_quant-variable_quant)**2
-        sq_diff_graphcast=(graphcast_variable_quant-variable_quant)**2
-    
-    
-    else:
-        if HRES_ground==True:
-            sq_diff_HRES=(HRES_variable_quant-HRES_truth_variable_quant)**2
-            sq_diff_pangu=(pangu_variable_quant-HRES_truth_variable_quant)**2
-            sq_diff_graphcast=(graphcast_variable_quant-HRES_truth_variable_quant)**2
-        else:
-            sq_diff_HRES=(HRES_variable_quant-variable_quant)**2
-            sq_diff_pangu=(pangu_variable_quant-variable_quant)**2
-            sq_diff_graphcast=(graphcast_variable_quant-variable_quant)**2
-    
-    
-    if operational_comp==False:  
-        dat_tot = pd.DataFrame({
-        
-        'Latitude': lat,
-        'Longitude': lon,
-        'Time': time,
-        'Sq_diff_HRES': sq_diff_HRES,
-        'Sq_diff_Pangu': sq_diff_pangu,
-        'Sq_diff_Fuxi': sq_diff_fuxi,
-        'Sq_diff_Graphcast': sq_diff_graphcast
-        
-    })
-        
-        model_columns = ['Sq_diff_HRES', 'Sq_diff_Pangu', 'Sq_diff_Fuxi', 'Sq_diff_Graphcast']
-    else:
-        dat_tot = pd.DataFrame({
-        
-        'Latitude': lat,
-        'Longitude': lon,
-        'Time': time,
-        'Sq_diff_HRES': sq_diff_HRES,
-        'Sq_diff_Pangu': sq_diff_pangu,
-        'Sq_diff_Graphcast': sq_diff_graphcast
-        
-    })
-        
-        model_columns = ['Sq_diff_HRES', 'Sq_diff_Pangu', 'Sq_diff_Graphcast']
-            
-    dat_tot['Longitude']=np.where(dat_tot['Longitude']>180,dat_tot['Longitude']-360,dat_tot['Longitude'])
-    
-    if along_lat==True:
-        
-        # Function to calculate RMSE
-        def calculate_rmse(df, model_cols):
-            rmse_dict = {}
-            for col in model_cols:
-                rmse_dict[col] = df.groupby(['Latitude'])[col].apply(lambda x: np.sqrt(np.mean(x)))
-            rmse_df = pd.DataFrame(rmse_dict).reset_index()
-            return rmse_df
-        
-        
-        
-    else:
-    
-        # Function to calculate RMSE
-        def calculate_rmse(df, model_cols):
-            rmse_dict = {}
-            for col in model_cols:
-                rmse_dict[col] = df.groupby(['Latitude', 'Longitude'])[col].apply(lambda x: np.sqrt(np.mean(x)))
-            rmse_df = pd.DataFrame(rmse_dict).reset_index()
-            return rmse_df
-    
-    
-    
-    # Calculate RMSE for each model at each (Latitude, Longitude) point
-    RMSE_point = calculate_rmse(dat_tot, model_columns)
-    
-   
-    # If using this function to build the latitude based RMSE line plot 
-    if along_lat==True:
-        
-        RMSE_point['Sq_diff_Pangu']=(RMSE_point['Sq_diff_Pangu']-RMSE_point['Sq_diff_HRES'])*100/RMSE_point['Sq_diff_HRES']
-        RMSE_point['Sq_diff_Graphcast']=(RMSE_point['Sq_diff_Graphcast']-RMSE_point['Sq_diff_HRES'])*100/RMSE_point['Sq_diff_HRES']
-        RMSE_point = RMSE_point.drop(columns=['Sq_diff_HRES'])
-
-        RMSE_point=RMSE_point.melt(id_vars='Latitude', var_name='Model')
-        RMSE_point['Model'] = RMSE_point['Model'].str.replace('Sq_diff_', '')
-        
-        return RMSE_point
-    
-    if ML_vs_IFS==True:
-        
-        if operational_comp==True:
-        
-            RMSE_point['Sq_diff_ML'] = np.minimum(RMSE_point['Sq_diff_Pangu'], RMSE_point['Sq_diff_Graphcast'])
-            RMSE_point['Best_model_name'] = np.where(RMSE_point['Sq_diff_Pangu'] <= RMSE_point['Sq_diff_Graphcast'], 'Sq_diff_Pangu', 'Sq_diff_Graphcast')
-            RMSE_point = RMSE_point.drop(columns=['Sq_diff_Pangu', 'Sq_diff_Graphcast'])
-            
-        
-            dat_tot = pd.merge(dat_tot, RMSE_point.loc[:,['Latitude','Longitude','Best_model_name']], on=['Latitude', 'Longitude'], how='left')
-            
-    
-            dat_tot['Sq_diff_ML']=np.where(dat_tot['Best_model_name'] == 'Sq_diff_Pangu', dat_tot['Sq_diff_Pangu'], dat_tot['Sq_diff_Graphcast'])
-            dat_tot=dat_tot.drop(columns=['Sq_diff_Pangu', 'Sq_diff_Graphcast'])
-            RMSE_point = RMSE_point.drop(columns=['Best_model_name'])
-            
-        else:
-            
-            # Determine the minimum squared difference and the corresponding model name
-            RMSE_point['Sq_diff_ML'] = RMSE_point[['Sq_diff_Pangu', 'Sq_diff_Graphcast', 'Sq_diff_Fuxi']].min(axis=1)
-            RMSE_point['Best_model_name'] = RMSE_point[['Sq_diff_Pangu', 'Sq_diff_Graphcast', 'Sq_diff_Fuxi']].idxmin(axis=1)
-            
-            # Drop the individual squared difference columns for the models
-            RMSE_point = RMSE_point.drop(columns=['Sq_diff_Pangu', 'Sq_diff_Graphcast', 'Sq_diff_Fuxi'])
-            
-            # Merge the 'Best_model_name' column with 'dat_tot'
-            dat_tot = pd.merge(dat_tot, RMSE_point.loc[:, ['Latitude', 'Longitude', 'Best_model_name']], on=['Latitude', 'Longitude'], how='left')
-            
-            # Map the minimum squared difference back to 'dat_tot' based on the best model name
-            dat_tot['Sq_diff_ML'] = dat_tot.apply(lambda row: row[row['Best_model_name']], axis=1)
-            
-            # Drop the individual squared difference columns for the models from 'dat_tot'
-            dat_tot = dat_tot.drop(columns=['Sq_diff_Pangu', 'Sq_diff_Graphcast', 'Sq_diff_Fuxi'])
-            
-            # Drop the 'Best_model_name' column 
-            RMSE_point = RMSE_point.drop(columns=['Best_model_name'])
-
-
-# Function to find the best two models at each (lat, lon) point
-    def find_best_two_models(rmse_df):
-        best_models = []
-        for idx, row in rmse_df.iterrows():
-            model_rmse = row[2:]  # RMSE values for all models at this (lat, lon)
-            best_model = model_rmse.idxmin()  # Best model
-            second_best_model = model_rmse[model_rmse != model_rmse.min()].idxmin()  # Second best model
-            RMSE_best_model = model_rmse.min()   #Difference in RMSE between best and second best model
-            RMSE_second_best_model=model_rmse[model_rmse != model_rmse.min()].min()
-            best_models.append((row['Latitude'], row['Longitude'], best_model, second_best_model, RMSE_best_model, RMSE_second_best_model))
-        
-        best_two_models_df = pd.DataFrame(best_models, columns=['Latitude', 'Longitude', 'Best_Model', 'Second_Best_Model','RMSE_Best_Model','RMSE_Second_Best_Model'])
-        return best_two_models_df
-
-    
-    best_two_models = find_best_two_models(RMSE_point)
-    
-    if robust == True: 
-    
-
-        def perform_paired_t_test(df, best_models):
-            results = []
-            for idx, row in best_models.iterrows():
-                lat, lon = row['Latitude'], row['Longitude']
-                best_model_col = 'Sq_diff_' + row['Best_Model'].split('_')[-1]
-                second_best_model_col = 'Sq_diff_' + row['Second_Best_Model'].split('_')[-1]
-                
-                lat_lon_data = df[(df['Latitude'] == lat) & (df['Longitude'] == lon)]
-                best_model_values = lat_lon_data[best_model_col]
-                second_best_model_values = lat_lon_data[second_best_model_col]
-                
-                lat_lon_data['Values']= best_model_values-second_best_model_values
-                
-                lat_lon_data = lat_lon_data.set_index(['Latitude', 'Time'])  #Here the location index does not matter. It is fixed since we are looking only at one location at a time.
-                
-
-                model_cluster = lm.PanelOLS.from_formula(
-                formula=("Values ~ 1"),
-                data=lat_lon_data).fit(cov_type="clustered", cluster_entity=False, cluster_time=True)
-                 
-                t_stat=model_cluster.tstats.iloc[0]  # positional; tstats is a 1-element Series indexed by 'Intercept'
-
-
-    
-                results.append({'Latitude': lat, 'Longitude': lon, 't_stat':t_stat})
-            return pd.DataFrame(results)
-    
-                
-        test_results = perform_paired_t_test(dat_tot, best_two_models)
-        test_results["Model"]=best_two_models["Best_Model"]
-        test_results["RMSE_best_model"]=best_two_models["RMSE_Best_Model"]
-        test_results["RMSE_second_best_model"]=best_two_models["RMSE_Second_Best_Model"]
-        test_results['Model'] = test_results['Model'].str.replace('Sq_diff_', '')
-        return test_results
-        
-    else: 
-            
-        best_two_models['Model'] = best_two_models["Best_Model"]
-        best_two_models['Model'] = best_two_models['Model'].str.replace('Sq_diff_', '')
-           
-        return best_two_models
-           
-            
-        
-     
-
-def p_val_cor (dat,df=36,alpha=0.1):
-    
-    dat["Model"]=np.where((dat["Model"] == "ML"),"DL",dat["Model"]) 
+        cols = models
+
+    vals = rmse[cols].values
+    best_i = vals.argmin(axis=1)
+    best_v = vals.min(axis=1)
+    masked = np.where(vals == best_v[:, None], np.inf, vals)
+    second_i = masked.argmin(axis=1)
+    second_v = np.where(np.isinf(masked.min(axis=1)), np.nan, masked.min(axis=1))
+    out = pd.DataFrame({'Latitude': rmse['Latitude'], 'Longitude': rmse['Longitude']})
+    names = np.array(cols)
+
+    if not robust:
+        out['Best_Model'] = names[best_i]
+        out['Second_Best_Model'] = names[second_i]
+        out['RMSE_Best_Model'] = best_v
+        out['RMSE_Second_Best_Model'] = second_v
+        out['Model'] = out['Best_Model']
+        return out
+
+    pos = {k: i for i, k in enumerate(zip(rmse['Latitude'], rmse['Longitude']))}
+    tvals = np.full(len(rmse), np.nan)
+    t0, n_pts = time.perf_counter(), len(pos)
+    for k, ((la, lo_), g) in enumerate(samples.groupby(['Latitude', 'Longitude'], sort=False), 1):
+        if k % 5000 == 0 or k == n_pts:
+            el = time.perf_counter() - t0
+            print(f'    grid-point tests {k}/{n_pts}: {_duration(el)} elapsed, '
+                  f'~{_duration(el / k * (n_pts - k))} left', flush=True)
+        i = pos[(la, lo_)]
+        d = g[cols[best_i[i]]].values - g[cols[second_i[i]]].values
+        y = pd.Series(d, index=pd.MultiIndex.from_arrays([g['Latitude'].values, g['Time'].values],
+                                                         names=['Latitude', 'Time']), name='Values')
+        res = lm.PanelOLS(y, pd.DataFrame({'Intercept': 1.0}, index=y.index)
+                          ).fit(cov_type='clustered', cluster_entity=False, cluster_time=True)
+        tvals[i] = res.tstats.iloc[0]
+
+    out['t_stat'] = tvals
+    out['Model'] = names[best_i]
+    out['RMSE_best_model'] = best_v
+    out['RMSE_second_best_model'] = second_v
+    return out
+
+
+def p_val_cor(dat, df=36, alpha=0.1):
+    """Two-sided p-values of the grid-point t-tests, FDR (Benjamini-Hochberg) corrected.
+    df = number of observations per grid point minus one-ish (36 for the 5 % tails of 2020)."""
+    dat = dat.copy()
+    dat['Model'] = np.where(dat['Model'] == 'ML', 'DL', dat['Model'])
     # Coerce to plain floats (handles entries that are 1-element Series from older runs)
-    tstat=dat['t_stat'].apply(lambda x: float(np.asarray(x).item())).astype(float)
-    dat['t_stat']=tstat
-    p_val=2*(t.cdf(-np.abs(tstat), df))
-    sig_cor=(statsmodels.stats.multitest.fdrcorrection(p_val,alpha=0.1)[0])*1
-    dat["Significant_cor"]=sig_cor
-    dat["Sig_Model_cor"]=np.where((dat["Significant_cor"] == 0),"NA",dat["Model"]) 
-
+    tstat = dat['t_stat'].apply(lambda x: float(np.asarray(x).item())).astype(float)
+    dat['t_stat'] = tstat
+    p_val = 2 * (t.cdf(-np.abs(tstat), df))
+    dat['Significant_cor'] = statsmodels.stats.multitest.fdrcorrection(p_val, alpha=alpha)[0] * 1
+    dat['Sig_Model_cor'] = np.where(dat['Significant_cor'] == 0, 'NA', dat['Model'])
     return dat
 
 
-    # Plot the QQ plot using plotnine
-def plot_RMSE_point_global(RMSE_point_df,title_pl="", guide_true=False, correction=True,test=True):
-        
-        if test==False:
-            
-            model_colors = {'HRES': '#DDDDDD', 'Pangu': '#40B0A6', 'Fuxi': 'pink', 'Graphcast':'#E1BA6A'}
-        
-            if guide_true==True:
-            
-               RMSE_base_plot_world=pw.load_ggplot((
-                ggplot()
-                + expand_limits(x=0, y=0)
-                + theme_void()
-                +theme_bw()+
-                geom_tile(RMSE_point_df,aes(x='Longitude',y='Latitude',fill='Model'))+
-                geom_map(world,  color='black', fill='white',alpha=0)+
-                scale_fill_manual(values= model_colors)+
-                scale_x_continuous(expand=(0,0))+
-                scale_y_continuous(expand=(0,0))+
-                #coord_fixed(1.5)+
-                labs(x='',y='', title=title_pl, fill="Best model")+
-                theme(text=element_text(family='Verdana'),
-                      axis_text=element_text(size=18),
-                      axis_title=element_text(size=18, face='bold'),
-                      title=element_text(size=20, face='bold'),
-                      legend_title=element_text(size=16, face='bold'),
-                      legend_text=element_text(size=22),
-                      legend_key_size= 30,
-                      legend_position='right'
-                      )
-                ))
+#%% Plot helpers
+#
+# Every plot function takes results keyed by model key (as returned by rmse_table / rmse_point)
+# and works for any number of models. Display names and colours come from config.FORECASTS
+# ('label', 'color'). Single-panel functions return a plotnine ggplot, so layers can still be
+# added; panel_grid() combines panels into one patchworklib figure with panel letters.
+
+# diverging blue-white-red scale used for "% difference" fills (white = no difference)
+_DIVERGING = ["#0B559F", "#2B7BBA", "#539ECD", "#89BEDC", "#BAD6EB", "#DBE9F6", "#FFFFFF",
+              "#FEDBCC", "#FCAF93", "#FC8161", "#F14E38", "#BD1E1D", "#A91016"]
+_DIVERGING_AT = [0, 0.25, 0.4167, 0.4583, 0.483, 0.4916, 0.50, 0.5087, 0.5117, 0.5417, 0.5833, 0.75, 1]
+_FALLBACK_COLORS = ['#4477AA', '#EE6677', '#228833', '#CCBB44', '#66CCEE', '#AA3377', '#BBBBBB']
+
+# kept separate from the model keys so it never clashes with a model called 'DL'
+DL = 'DL'   # the merged "best data-driven model" of rmse_point(reference=...) ('ML' before p_val_cor)
+
+world = None   # Natural Earth country outlines; loaded on first use by _world()
+
+
+def label(m):
+    """Display name of a model key ('ML'/'DL' -> 'DL')."""
+    if m in ('ML', DL):
+        return DL
+    return config.FORECASTS.get(m, {}).get('label', m)
+
+
+def _ordered(models):
+    """Model keys in config.FORECASTS order (unknown keys last, in the order given)."""
+    known = [m for m in config.FORECASTS if m in models]
+    return known + [m for m in models if m not in known]
+
+
+def palette(models, overrides=None):
+    """{display label: colour} for the given model keys, from config.FORECASTS['color']."""
+    out, spare = {}, iter(_FALLBACK_COLORS)
+    for m in models:
+        c = (overrides or {}).get(m) or config.FORECASTS.get(m, {}).get('color') or next(spare, 'gray')
+        out[label(m)] = c
+    return out
+
+
+def model_columns(table):
+    """Model columns of an rmse_table / rmse_region result (i.e. not the 's ...' test columns)."""
+    return [c for c in table.columns if not str(c).startswith('s ')]
+
+
+def _lead_label(days, short=False):
+    if short:
+        return f'{days} d'
+    return f'{days} day' if days == 1 else f'{days} days'
+
+
+def _world():
+    global world
+    if world is None:
+        import geopandas as gpd
+        world = gpd.read_file('https://naturalearth.s3.amazonaws.com/110m_cultural/ne_110m_admin_0_countries.zip')
+    return world
+
+
+def _var_axis(var):
+    return f'{config.VAR_LABELS.get(var, var)}, {config.UNITS.get(var, "")}'
+
+
+def panel_grid(panels, ncol, letters=True, by='row', fontsize=30, figsize=None):
+    """Combine ggplots (or patchworklib Bricks) into one figure.
+
+    panels   list of ggplot / Bricks, in the order they should be lettered
+    ncol     number of columns
+    by       'row': fill rows first (a b c / d e f); 'col': fill columns first (a d / b e / c f)
+    letters  True for a, b, c, ...; a list of strings for custom labels; False for none
+    figsize  passed to pw.load_ggplot for every ggplot panel (None = the plot's own size)
+    """
+    bricks = [pw.load_ggplot(p, figsize=figsize) if isinstance(p, ggplot) else p for p in panels]
+    if letters:
+        labs_ = letters if isinstance(letters, (list, tuple)) else [chr(ord('a') + i) for i in range(len(bricks))]
+        for b, l in zip(bricks, labs_):
+            b.set_index(l, fontsize=fontsize)
+    if by == 'row':
+        groups = [bricks[i:i + ncol] for i in range(0, len(bricks), ncol)]
+        join_in, join_out = (lambda a, b: a | b), (lambda a, b: a / b)
+    else:
+        nrow = int(np.ceil(len(bricks) / ncol))
+        groups = [bricks[i:i + nrow] for i in range(0, len(bricks), nrow)]
+        join_in, join_out = (lambda a, b: a / b), (lambda a, b: a | b)
+    out = None
+    for g in groups:
+        part = g[0]
+        for b in g[1:]:
+            part = join_in(part, b)
+        out = part if out is None else join_out(out, part)
+    return out
+
+
+#%% Scorecards (regional RMSE per lead time)
+
+def _scorecard_data(tables, region, reference, short_leads):
+    leads = sorted(tables)
+    models = _ordered(list(dict.fromkeys(m for d in leads for m in model_columns(tables[d]))))
+    if reference is not None and reference not in models:
+        raise ValueError(f'reference {reference!r} not among the models {models}')
+    order = ([reference] if reference is not None else []) + [m for m in models if m != reference]
+    rows = []
+    for d in leads:
+        row = tables[d].loc[region]
+        present = [m for m in order if m in row.index and pd.notna(row[m])]
+        if reference is not None and reference not in present:
+            continue                                   # nothing to compare against at this lead
+        vals = {m: float(row[m]) for m in present}
+        base = vals[reference] if reference is not None else np.mean(list(vals.values()))
+        best = min(vals, key=vals.get)
+        for m in present:
+            if reference is not None:
+                sig = row.get(f's {m}', 0.0) if m != reference else 0.0
             else:
-                   
-                RMSE_base_plot_world=pw.load_ggplot((
-                 ggplot()
-                 + expand_limits(x=0, y=0)
-                 + theme_void()
-                 +theme_bw()+
-                 geom_tile(RMSE_point_df,aes(x='Longitude',y='Latitude',fill='Model'))+
-                 geom_map(world,  color='black', fill='white',alpha=0)+
-                 scale_fill_manual(values= model_colors, guide=False)+
-                 scale_x_continuous(expand=(0,0))+
-                 scale_y_continuous(expand=(0,0))+
-                 #coord_fixed(1.5)+
-                 labs(x='',y='', title=title_pl)+
-                 theme(text=element_text(family='Verdana'),
-                       axis_text=element_text(size=22),
-                       axis_title=element_text(size=22, face='bold'),
-                       title=element_text(size=24, face='bold')
-                       )
-                 ))
-                
-            return RMSE_base_plot_world
-        
-        else:
-        
-            model_colors = {'HRES': 'red', 'DL':'blue'}
-        
-            if correction==True:
-                RMSE_point_gray=RMSE_point_df[RMSE_point_df["Sig_Model_cor"]=="NA"]
-                RMSE_point_df = RMSE_point_df[RMSE_point_df["Sig_Model_cor"]!="NA"]
-            
-            
-                if guide_true==True:
-                
-                   RMSE_base_plot_world=pw.load_ggplot((
-                    ggplot()
-                    + expand_limits(x=0, y=0)
-                    + theme_void()
-                    +theme_bw()+
-                    geom_tile(RMSE_point_df,aes(x='Longitude',y='Latitude',fill='Sig_Model_cor'))+
-                    geom_tile(RMSE_point_gray,aes(x='Longitude',y='Latitude'),fill='gray',show_legend=False)+
-                    geom_map(world,  color='black', fill='white',alpha=0)+
-                    scale_fill_manual(values= model_colors)+
-                    scale_x_continuous(expand=(0,0))+
-                    scale_y_continuous(expand=(0,0))+
-                    #coord_fixed(1.5)+
-                    labs(x='',y='', title=title_pl, fill="Best model")+
-                    theme(text=element_text(family='Verdana'),
-                          axis_text=element_text(size=18),
-                          axis_title=element_text(size=18, face='bold'),
-                          title=element_text(size=20, face='bold'),
-                          legend_title=element_text(size=16, face='bold'),
-                          legend_text=element_text(size=22),
-                          legend_key_size= 30,
-                          legend_position='right'
-                          )
-                    ))
-                else:
-                       
-                    RMSE_base_plot_world=pw.load_ggplot((
-                     ggplot()
-                     + expand_limits(x=0, y=0)
-                     + theme_void()
-                     +theme_bw()+
-                     geom_tile(RMSE_point_df,aes(x='Longitude',y='Latitude',fill='Sig_Model_cor'))+
-                     geom_tile(RMSE_point_gray,aes(x='Longitude',y='Latitude'),fill='gray',show_legend=False)+
-                     geom_map(world,  color='black', fill='white',alpha=0)+
-                     scale_fill_manual(values= model_colors, guide=False)+
-                     scale_x_continuous(expand=(0,0))+
-                     scale_y_continuous(expand=(0,0))+
-                     #coord_fixed(1.5)+
-                     labs(x='',y='', title=title_pl)+
-                     theme(text=element_text(family='Verdana'),
-                           axis_text=element_text(size=22),
-                           axis_title=element_text(size=22, face='bold'),
-                           title=element_text(size=24, face='bold')
-                           )
-                     ))
-                
-                
-            else:
-                RMSE_point_gray=RMSE_point_df[RMSE_point_df["Sig_Model"]=="NA"]
-                
-                if guide_true==True:
-                
-                   RMSE_base_plot_world=pw.load_ggplot((
-                    ggplot()
-                    + expand_limits(x=0, y=0)
-                    + theme_void()
-                    +theme_bw()+
-                    geom_tile(RMSE_point_df,aes(x='Longitude',y='Latitude',fill='Sig_Model'))+
-                    geom_tile(RMSE_point_gray,aes(x='Longitude',y='Latitude'),fill='gray')+
-                    geom_map(world,  color='black', fill='white',alpha=0)+
-                    scale_fill_manual(values= model_colors)+
-                    scale_x_continuous(expand=(0,0))+
-                    scale_y_continuous(expand=(0,0))+
-                    #coord_fixed(1.5)+
-                    labs(x='',y='', title=title_pl, fill="Best model")+
-                    theme(text=element_text(family='Verdana'),
-                          axis_text=element_text(size=18),
-                          axis_title=element_text(size=18, face='bold'),
-                          title=element_text(size=20, face='bold'),
-                          legend_title=element_text(size=16, face='bold'),
-                          legend_text=element_text(size=22),
-                          legend_key_size= 30,
-                          legend_position='right'
-                          )
-                    ))
-                else:
-                       
-                    RMSE_base_plot_world=pw.load_ggplot((
-                     ggplot()
-                     + expand_limits(x=0, y=0)
-                     + theme_void()
-                     +theme_bw()+
-                     geom_tile(RMSE_point_df,aes(x='Longitude',y='Latitude',fill='Sig_Model'))+
-                     geom_map(world,  color='black', fill='white',alpha=0)+
-                     scale_fill_manual(values= model_colors, guide=False)+
-                     scale_x_continuous(expand=(0,0))+
-                     scale_y_continuous(expand=(0,0))+
-                     #coord_fixed(1.5)+
-                     labs(x='',y='', title=title_pl)+
-                     theme(text=element_text(family='Verdana'),
-                           axis_text=element_text(size=22),
-                           axis_title=element_text(size=22, face='bold'),
-                           title=element_text(size=24, face='bold')
-                           )
-                     ))
-            
-            return RMSE_base_plot_world
-    
-    
-def plot_RMSE_line_lat(RMSE_point_df,title_pl="", guide_true=False):
-    
-    
-    if guide_true==True:
-    
-       RMSE_base_plot_world=pw.load_ggplot((
-        ggplot()+
-        theme_bw()+
-        geom_line(RMSE_point_df,aes(x='Latitude',y='value',color='Model'))+
-        scale_color_manual(values= model_colors)+
-        scale_x_continuous(expand=(0,0), breaks=[-90,-60,-30,0,30,60,90])+
-        scale_y_continuous(expand=(0,0))+
-        coord_cartesian(ylim=[-50,50])+
-        labs(x='',y='', title=title_pl, fill="Best model")+
-        theme(text=element_text(family='Verdana'),
-              axis_text=element_text(size=18),
-              axis_title=element_text(size=18, face='bold'),
-              title=element_text(size=20, face='bold'),
-              legend_title=element_text(size=20, face='bold'),
-              legend_text=element_text(size=22),
-              legend_key_size= 30,
-              legend_position='right'
-              )
-        ))
-    else:
-           
-       RMSE_base_plot_world=pw.load_ggplot((
-        ggplot()+
-        theme_bw()+
-        geom_line(RMSE_point_df,aes(x='Latitude',y='value',color='Model'),show_legend=guide_true,size=0.7)+
-        scale_color_manual(values= model_colors)+
-        scale_x_continuous(expand=(0,0), breaks=[-90,-60,-30,0,30,60,90])+
-        scale_y_continuous(expand=(0,0))+
-        coord_cartesian(ylim=[-50,50])+
-         labs(x='',y='', title=title_pl)+
-         theme(text=element_text(family='Verdana'),
-               axis_text=element_text(size=22),
-               axis_title=element_text(size=22, face='bold'),
-               title=element_text(size=24, face='bold')
-               )
-         ))
-    
-    return RMSE_base_plot_world   
+                sig = row.get('s Best', 0.0) if m == best else 0.0
+            rows.append(dict(Model=label(m), Days=_lead_label(d, short_leads), RMSE=round(vals[m], 2),
+                             Difference=(vals[m] - base) / base * 100,
+                             Significance='yes' if (pd.notna(sig) and sig == 1) else 'no'))
+    df = pd.DataFrame(rows)
+    # first model at the top of the card
+    df['Model'] = pd.Categorical(df['Model'], categories=[label(m) for m in reversed(order)])
+    df['Days'] = pd.Categorical(df['Days'], categories=[_lead_label(d, short_leads) for d in leads])
+    return df, len(order)
 
 
+def plot_scorecard(tables, region, reference=config.DEFAULT_REFERENCE, limit=60,
+                   text_size_table=30, text_size_axis=28, short_leads=True):
+    """One scorecard: models x lead times for one region, with the RMSE written in each cell.
 
-def plot_RMSE_magnitude(RMSE_point_df,title_pl="", guide_true=False, all_models=False):
-    
-    
-    
-    if all_models==False:
-        RMSE_point_df['Magnitude']=RMSE_point_df['RMSE_best_model']-RMSE_point_df['RMSE_second_best_model']
-        RMSE_point_df['Magnitude']=np.where((RMSE_point_df['Model']=='HRES'),-RMSE_point_df['Magnitude']*100/RMSE_point_df['RMSE_best_model'],RMSE_point_df['Magnitude']*100/RMSE_point_df['RMSE_second_best_model'])
-    else:
-        RMSE_point_df['Magnitude']=-(RMSE_point_df['RMSE_Best_Model']-RMSE_point_df['RMSE_Second_Best_Model'])*100/RMSE_point_df['RMSE_Second_Best_Model']
-    
-    if guide_true==True:
-        
-        
-        if all_models==False:
-        
-           RMSE_base_plot_world=pw.load_ggplot((
-            ggplot()
-            + expand_limits(x=0, y=0)
-            + theme_void()
-            +theme_bw()+
-            geom_tile(RMSE_point_df,aes(x='Longitude',y='Latitude',fill='Magnitude'))+
-            geom_map(world,  color='black', fill='white',alpha=0)+
-            scale_fill_gradientn(colors=["#0B559F","#2B7BBA","#539ECD","#89BEDC", "#BAD6EB", "#DBE9F6", "#FFFFFF", "#FEDBCC", "#FCAF93", "#FC8161", "#F14E38", "#BD1E1D", "#A91016"],
-                                 values=[0, 0.25,0.4167,0.4583,0.483,0.4916,0.50,0.5087,0.5117,0.5417,0.5833,0.75,1], breaks=[-90,-50, -20, 0, 20, 50, 90], limits=[-100,100], 
-                                 name="% difference in RMSE vs IFS HRES")+
-            scale_x_continuous(expand=(0,0))+
-            scale_y_continuous(expand=(0,0))+
-            #coord_fixed(1.5)+
-            labs(x='',y='', title=title_pl, fill="Best model")+
-            theme(plot_background=element_rect(fill='white'),
-                  text=element_text(family='Verdana', color= 'black'),
-                  axis_text=element_text(size=22),
-                  axis_title=element_text(size=22, face='bold'),
-                  title=element_text(size=24, face='bold', hjust=0),
-                  legend_title=element_text(size=24, face='bold'),
-                  legend_text=element_text(size=18),
-                  legend_key_width=15,
-                  legend_key_height=70,
-                  legend_position='bottom')))
-           
-        else:
-            
-            RMSE_base_plot_world=pw.load_ggplot((
-             ggplot()
-             + expand_limits(x=0, y=0)
-             + theme_void()
-             +theme_bw()+
-             geom_tile(RMSE_point_df,aes(x='Longitude',y='Latitude',fill='Magnitude'))+
-             geom_map(world,  color='black', fill='white',alpha=0)+
-             scale_fill_gradient(low="#FFFFFF", high="#0B559F", breaks=[0,20,40,60,80,100],limits=[0,90],
-                                  name="% difference in RMSE between the two best models")+
-             scale_x_continuous(expand=(0,0))+
-             scale_y_continuous(expand=(0,0))+
-             #coord_fixed(1.5)+
-             labs(x='',y='', title=title_pl, fill="Best model")+
-             theme(plot_background=element_rect(fill='white'),
-                   text=element_text(family='Verdana', color= 'black'),
-                   axis_text=element_text(size=22),
-                   axis_title=element_text(size=22, face='bold'),
-                   title=element_text(size=24, face='bold', hjust=0),
-                   legend_title=element_text(size=20, face='bold'),
-                   legend_text=element_text(size=18),
-                   legend_key_width=15,
-                   legend_key_height=70,
-                   legend_position='bottom')))
-            
-        
-    else:
-        
-        if all_models==False:
-
-            RMSE_base_plot_world=pw.load_ggplot((
-            ggplot()
-            + expand_limits(x=0, y=0)
-            + theme_void()
-            +theme_bw()+
-            geom_tile(RMSE_point_df,aes(x='Longitude',y='Latitude',fill='Magnitude'),show_legend=guide_true)+
-            geom_map(world,  color='black', fill='white',alpha=0)+
-            scale_fill_gradientn(colors=["#0B559F","#2B7BBA","#539ECD","#89BEDC", "#BAD6EB", "#DBE9F6", "#FFFFFF", "#FEDBCC", "#FCAF93", "#FC8161", "#F14E38", "#BD1E1D", "#A91016"],
-                                 values=[0, 0.25,0.4167,0.4583,0.483,0.4916,0.50,0.5087,0.5117,0.5417,0.5833,0.75,1], breaks=[-90,-50, -10, 0, 10, 50, 90], limits=[-100,100], 
-                                 name="% difference in RMSE vs IFS HRES")+
-            scale_x_continuous(expand=(0,0))+
-            scale_y_continuous(expand=(0,0))+
-            #coord_fixed(1.5)+
-            labs(x='',y='', title=title_pl)+
-            theme(text=element_text(family='Verdana'),
-                  axis_text=element_text(size=22),
-                  axis_title=element_text(size=22, face='bold'),
-                  title=element_text(size=24, face='bold')
-                  )
-            ))
-            
-            
-        else:
-            
-            RMSE_base_plot_world=pw.load_ggplot((
-            ggplot()
-            + expand_limits(x=0, y=0)
-            + theme_void()
-            +theme_bw()+
-            geom_tile(RMSE_point_df,aes(x='Longitude',y='Latitude',fill='Magnitude'),show_legend=guide_true)+
-            geom_map(world,  color='black', fill='white',alpha=0)+
-            scale_fill_gradient(low="#FFFFFF", high="#0B559F",breaks=[0,20,40,60,80,100],limits=[0,90],
-                                 name="% difference in RMSE between the two best models")+
-            scale_x_continuous(expand=(0,0))+
-            scale_y_continuous(expand=(0,0))+
-            #coord_fixed(1.5)+
-            labs(x='',y='', title=title_pl)+
-            theme(text=element_text(family='Verdana'),
-                  axis_text=element_text(size=22),
-                  axis_title=element_text(size=22, face='bold'),
-                  title=element_text(size=24, face='bold')
-                  )
-            ))
-            
-
-    
-    return RMSE_base_plot_world
-    
-  
+    tables     {lead_days: rmse_table(...)}; any lead times, any models. A model missing at a
+               lead time (e.g. a run that only has the 3-day lead) leaves that cell empty.
+    reference  model key: fill = % difference in RMSE vs that model; black outline = significantly
+               different from it ('s <model>' column).
+               None: fill = % difference from the mean RMSE of the models in that cell; black
+               outline = the best model, if significantly better than the runner-up ('s Best').
+    limit      the fill scale runs from -limit to +limit %.
+    """
+    df, _ = _scorecard_data(tables, region, reference, short_leads)
+    legend = ('% difference in RMSE vs ' + label(reference)) if reference is not None \
+        else '% difference from mean RMSE of the models'
+    return (ggplot(df, aes(x='Days', y='Model'))
+            + geom_tile(aes(fill='Difference', color='Significance', width=0.9, height=0.9), size=4)
+            + scale_color_manual(values={'no': 'white', 'yes': 'black'}, guide=False)
+            + geom_text(aes(label='RMSE'), color='black', size=text_size_table)
+            + scale_fill_gradientn(colors=_DIVERGING, values=_DIVERGING_AT, limits=[-limit, limit],
+                                   breaks=[round(limit * f) for f in (-1, -.5, -1 / 6, 0, 1 / 6, .5, 1)],
+                                   name=legend)
+            + scale_y_discrete(drop=False)
+            + theme_minimal()
+            + theme(plot_background=element_rect(fill='white'),
+                    text=element_text(family='Verdana', color='black'),
+                    axis_text=element_text(size=text_size_axis),
+                    axis_title=element_text(size=32, face='bold'),
+                    title=element_text(size=44, face='bold', hjust=0),
+                    legend_title=element_text(size=34, face='bold'),
+                    legend_text=element_text(size=28),
+                    legend_key_width=20,
+                    legend_key_height=150,
+                    legend_position='bottom'))
 
 
-def qqplot_extreme(dat_mem, quant, operational_comp, greater, guide_true=False):
-    
-    theoretical=dat_mem[0]
-    nwp_det=dat_mem[2]
-    AI_det_1=dat_mem[3]
-    AI_det_2=dat_mem[4]
-    if operational_comp==False:
-        AI_det_3=dat_mem[5]
-        num_pred_models=4
-    else: 
-        num_pred_models=3
-    
-    
-    if greater==True:
-         variable_quant=theoretical[theoretical>np.quantile(theoretical,quant)]
-         HRES_variable_quant=nwp_det[nwp_det>np.quantile(nwp_det,quant)]
-         pangu_variable_quant=AI_det_1[AI_det_1>np.quantile(AI_det_1,quant)]
-         if operational_comp==False:
-             fuxi_variable_quant=AI_det_2[AI_det_2>np.quantile(AI_det_2,quant)]
-             graphcast_variable_quant=AI_det_3[AI_det_3>np.quantile(AI_det_3,quant)]
-         else:
-            graphcast_variable_quant=AI_det_2[AI_det_2>np.quantile(AI_det_2,quant)]
-         
-  
-         true_quantiles = np.percentile( variable_quant, np.arange(0, 99, 1))
-         predicted_quantiles1 = np.percentile(HRES_variable_quant, np.arange(0, 99, 1))
-         predicted_quantiles2 = np.percentile(pangu_variable_quant, np.arange(0, 99, 1))
-         if operational_comp==False:
-             predicted_quantiles3 = np.percentile(fuxi_variable_quant, np.arange(0, 99, 1))
-             predicted_quantiles4 = np.percentile(graphcast_variable_quant, np.arange(0, 99, 1))
-         else:
-             predicted_quantiles3 = np.percentile(graphcast_variable_quant, np.arange(0, 99, 1))
-    else:
-         variable_quant=theoretical[theoretical<np.quantile(theoretical,quant)]
-         HRES_variable_quant=nwp_det[nwp_det<np.quantile(nwp_det,quant)]
-         pangu_variable_quant=AI_det_1[AI_det_1<np.quantile(AI_det_1,quant)]
-         if operational_comp==False:
-             fuxi_variable_quant=AI_det_2[AI_det_2<np.quantile(AI_det_2,quant)]
-             graphcast_variable_quant=AI_det_3[AI_det_3<np.quantile(AI_det_3,quant)]
-         else:
-             graphcast_variable_quant=AI_det_2[AI_det_2<np.quantile(AI_det_2,quant)]
-         
-         true_quantiles = np.percentile( variable_quant, np.arange(1, 100, 1))
-         predicted_quantiles1 = np.percentile(HRES_variable_quant, np.arange(1, 100, 1))
-         predicted_quantiles2 = np.percentile(pangu_variable_quant, np.arange(1, 100, 1))
-         if operational_comp==False:
-             predicted_quantiles3 = np.percentile(fuxi_variable_quant, np.arange(1, 100, 1))
-             predicted_quantiles4 = np.percentile(graphcast_variable_quant, np.arange(1, 100, 1))
-         else:
-             predicted_quantiles3 = np.percentile(graphcast_variable_quant, np.arange(1, 100, 1))
-             
+def scorecard_grid(tables, title='', reference=config.DEFAULT_REFERENCE, regions=None, limit=60):
+    """Scorecards for all regions: 'Global' on top (with legend and title), the rest in pairs.
+    Panel height grows with the number of models. Replaces tile_depth_all()."""
+    regions = list(config.REGIONS if regions is None else regions)
+    _, n_models = _scorecard_data(tables, regions[0], reference, True)
+    size = (6.4, 1.6 * n_models)                      # 3 models -> plotnine's default 6.4 x 4.8
+    panels = []
+    if 'Global' in regions:
+        panels.append(pw.load_ggplot(
+            plot_scorecard(tables, 'Global', reference, limit, text_size_table=40, text_size_axis=30,
+                           short_leads=False) + labs(x='', y='Global', title=title), figsize=size))
+    rest = [pw.load_ggplot(plot_scorecard(tables, r, reference, limit) + labs(x='', y=r)
+                           + theme(legend_position='none'), figsize=size)
+            for r in regions if r != 'Global']
+    pairs = panel_grid(rest, ncol=2, letters=False) if rest else None
+    if not panels:
+        return pairs
+    return panels[0] / pairs if pairs is not None else panels[0]
 
-    model_colors = {'HRES': 'black', 'Pangu': '#40B0A6', 'Fuxi': '#99DDFF', 'Graphcast':'#E1BA6A'}
 
-    if operational_comp==False:
-        qqplot_data = pd.DataFrame({
-            'True': np.tile(true_quantiles, num_pred_models),
-            'Predicted': np.concatenate([predicted_quantiles1, predicted_quantiles2, predicted_quantiles3, predicted_quantiles4]),
-            'Model': np.repeat(['HRES', 'Pangu', 'Fuxi','Graphcast'], len(true_quantiles))
-        })
-         
+#%% Best-model table
 
-    else:
-        qqplot_data = pd.DataFrame({
-            'True': np.tile(true_quantiles, num_pred_models),
-            'Predicted': np.concatenate([predicted_quantiles1, predicted_quantiles2, predicted_quantiles3]),
-            'Model': np.repeat(['HRES', 'Pangu','Graphcast'], len(true_quantiles))
-        })
-         
-        
-        # Plot the QQ plot using plotnine
-    
-    if guide_true==True:
-        
-        plot_extr=(
-            ggplot(qqplot_data, aes(x='True', y='Predicted', color='Model')) +
-            geom_abline(intercept=0, slope=1, linetype='dashed', color='black') +
-            geom_point(size=2.5) +
-            labs(x='True Values', y='Predicted Values', title='QQ Plot of Predicted vs True Values')+
-            scale_color_manual(values= model_colors)+\
-            labs(x='ERA5 10m windspeed, m/s', y='Predicted 10m windspeed, m/s', title='QQ Plot of Predicted vs ERA5, 10m windspeed over 20 m/s')+\
-                    theme_bw()+\
-                    theme(
+def plot_best_model(tables, regions=None, legend=True):
+    """Best model (lowest RMSE) per region and lead time; black outline = significantly better
+    than the runner-up ('s Best'). tables: {lead_days: rmse_table(...)}. Replaces tile_comp_plot()."""
+    leads = sorted(tables)
+    regions = [r for r in (config.REGIONS if regions is None else regions)
+               if any(r in tables[d].index for d in leads)]
+    all_models = _ordered(list(dict.fromkeys(m for d in leads for m in model_columns(tables[d]))))
+    rows = []
+    for d in leads:
+        t_ = tables[d]
+        models = model_columns(t_)
+        for r in regions:
+            if r not in t_.index:
+                continue
+            vals = t_.loc[r, models].astype(float)
+            if vals.isna().all():
+                continue
+            sig = t_.loc[r].get('s Best', 0.0)
+            rows.append(dict(Region=r, Day_quant=_lead_label(d), Model=label(vals.idxmin()),
+                             Significance='yes' if (pd.notna(sig) and sig == 1) else 'no'))
+    df = pd.DataFrame(rows)
+    df['Region'] = pd.Categorical(df['Region'], categories=list(reversed(regions)))   # first region on top
+    df['Day_quant'] = pd.Categorical(df['Day_quant'], categories=[_lead_label(d) for d in leads])
+    df['Model'] = pd.Categorical(df['Model'], categories=[label(m) for m in all_models])
+    return (ggplot(df)
+            + geom_tile(aes(x='Day_quant', y='Region', fill='Model', color='Significance', width=0.9, height=0.9),
+                        size=1.5)
+            + scale_color_manual(values={'no': 'white', 'yes': 'black'}, guide=False)
+            + scale_fill_manual(values=palette(all_models), drop=False, guide=('legend' if legend else False))
+            + theme_minimal()
+            + theme(plot_background=element_rect(fill='white'),
                     text=element_text(family='Verdana'),
-                    axis_text=element_text(size=15),
-                    axis_title=element_text(size=21, face='bold'),
+                    axis_text=element_text(size=24),
+                    axis_title=element_text(size=24, face='bold'),
                     title=element_text(size=28, face='bold'),
                     legend_title=element_text(size=22, face='bold'),
                     legend_text=element_text(size=22),
-                    legend_key_size= 50,
-                    legend_position='right'
-                )+ 
-                guides(colour = guide_legend(override_aes = {"size":8}, order=1))
-            )
+                    legend_key_size=50,
+                    legend_position='bottom')
+            + labs(x='', y=''))
+
+
+#%% Grid-point maps
+
+def _map_theme(legend, position='right', big_legend=True):
+    if legend and big_legend:
+        return theme(text=element_text(family='Verdana'),
+                     axis_text=element_text(size=18),
+                     axis_title=element_text(size=18, face='bold'),
+                     title=element_text(size=20, face='bold'),
+                     legend_title=element_text(size=16, face='bold'),
+                     legend_text=element_text(size=22),
+                     legend_key_size=30,
+                     legend_position=position)
+    return theme(text=element_text(family='Verdana'),
+                 axis_text=element_text(size=22),
+                 axis_title=element_text(size=22, face='bold'),
+                 title=element_text(size=24, face='bold'))
+
+
+def _map_layers():
+    return [geom_map(_world(), color='black', fill='white', alpha=0),
+            scale_x_continuous(expand=(0, 0)),
+            scale_y_continuous(expand=(0, 0))]
+
+
+def plot_gridpoint_best(df, reference=config.DEFAULT_REFERENCE, title='', legend=False, significant_only=True):
+    """Map of the best model at each grid point. df = p_val_cor(rmse_point(...)).
+
+    reference        as passed to rmse_point: the map shows the reference (red) vs the best
+                     data-driven model 'DL' (blue); None: each model in its config colour.
+    significant_only True: points where the difference is not significant after FDR correction
+                     are gray. False: colour every point by its best model.
+    Replaces plot_RMSE_point_global().
+    """
+    df = df.copy()
+    df['Model'] = df['Model'].replace({'ML': DL})
+    if reference is not None:
+        colors = {label(reference): 'red', DL: 'blue'}
     else:
-        plot_extr=(
-            ggplot(qqplot_data, aes(x='True', y='Predicted', color='Model')) +
-            geom_abline(intercept=0, slope=1, linetype='dashed', color='black') +
-            geom_point(size=2.5) +
-            labs(x='True Values', y='Predicted Values', title='QQ Plot of Predicted vs True Values')+
-            scale_color_manual(values= model_colors, guide=False)+\
-            labs(x='ERA5 10m windspeed, m/s', y='Predicted 10m windspeed, m/s', title='QQ Plot of Predicted vs ERA5, 10m windspeed over 20 m/s')+\
-                    theme_bw()+\
-                    theme(
-                    text=element_text(family='Verdana'),
-                    axis_text=element_text(size=15),
-                    axis_title=element_text(size=21, face='bold'),
-                    title=element_text(size=28, face='bold')
-                )
-            )
-            
-
-    return(plot_extr) 
-
-    
-
-
-def qqplot_all(dat_tot, quant=0.95, greater=True, HRES_ground=False, operational_comp=True, temperature=True, fig_prefix=None):
-    # fig_prefix: e.g. 'figs/qqplot_temp_5d_cold_q10'. If given, the 6-panel macro-region figure
-    # is saved to f'{fig_prefix}_macro.png'. The returned 12-panel grid is saved by the caller.
-    if fig_prefix is not None:
-        os.makedirs(os.path.dirname(fig_prefix) or '.', exist_ok=True)
-    
-    if temperature==True:
-    
-        qq_NH=pw.load_ggplot(qqplot_extreme(dat_tot[1], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='Northern Hempisphere'))
-        qq_SH=pw.load_ggplot(qqplot_extreme(dat_tot[3], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='Southern Hemisphere'))
-        qq_tropics=pw.load_ggplot(qqplot_extreme(dat_tot[5], quant, operational_comp=operational_comp, greater=greater, guide_true=True)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='Tropics'))
-        qq_EXTRA=pw.load_ggplot(qqplot_extreme(dat_tot[7], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='Extra-Tropics'))
-        qq_ARC=pw.load_ggplot(qqplot_extreme(dat_tot[9], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='Arctic'))
-        qq_ANT=pw.load_ggplot(qqplot_extreme(dat_tot[11], quant, operational_comp=operational_comp, greater=greater, guide_true=True)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='Antartic'))
-            
-        if fig_prefix is not None:
-            ((qq_NH|qq_SH)/(qq_tropics|qq_EXTRA)/(qq_ARC|qq_ANT)).savefig(f'{fig_prefix}_macro.png')
-        
-        qq_EU=pw.load_ggplot(qqplot_extreme(dat_tot[13], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='Europe'))
-        qq_NAM=pw.load_ggplot(qqplot_extreme(dat_tot[15], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='North America'))
-        qq_NAT=pw.load_ggplot(qqplot_extreme(dat_tot[17], quant, operational_comp=operational_comp, greater=greater, guide_true=True)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='North Atlantic'))
-        qq_NAP=pw.load_ggplot(qqplot_extreme(dat_tot[19], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='North Pacific'))
-        qq_EA=pw.load_ggplot(qqplot_extreme(dat_tot[21], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='East Asia'))
-        qq_ANZ=pw.load_ggplot(qqplot_extreme(dat_tot[23], quant, operational_comp=operational_comp, greater=greater, guide_true=True)+\
-        labs(x='ERA5 2m temperature, K', y='Predicted 2m temperature, K', title='AusNZ'))
-        
+        colors = palette(_ordered([m for m in df['Model'].unique()]))
+    if significant_only:
+        if 'Sig_Model_cor' not in df:
+            raise ValueError('significant_only=True needs the output of p_val_cor()')
+        shown = df[df['Sig_Model_cor'] != 'NA'].copy()
+        gray = df[df['Sig_Model_cor'] == 'NA']
     else:
-        
-        qq_NH=pw.load_ggplot(qqplot_extreme(dat_tot[1], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='Northern Hempisphere'))
-        qq_SH=pw.load_ggplot(qqplot_extreme(dat_tot[3], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='Southern Hemisphere'))
-        qq_tropics=pw.load_ggplot(qqplot_extreme(dat_tot[5], quant, operational_comp=operational_comp, greater=greater, guide_true=True)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='Tropics'))
-        qq_EXTRA=pw.load_ggplot(qqplot_extreme(dat_tot[7], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='Extra-Tropics'))
-        qq_ARC=pw.load_ggplot(qqplot_extreme(dat_tot[9], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='Arctic'))
-        qq_ANT=pw.load_ggplot(qqplot_extreme(dat_tot[11], quant, operational_comp=operational_comp, greater=greater, guide_true=True)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='Antartic'))
-            
-        if fig_prefix is not None:
-            ((qq_NH|qq_SH)/(qq_tropics|qq_EXTRA)/(qq_ARC|qq_ANT)).savefig(f'{fig_prefix}_macro.png')
-        
-        qq_EU=pw.load_ggplot(qqplot_extreme(dat_tot[13], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='Europe'))
-        qq_NAM=pw.load_ggplot(qqplot_extreme(dat_tot[15], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='North America'))
-        qq_NAT=pw.load_ggplot(qqplot_extreme(dat_tot[17], quant, operational_comp=operational_comp, greater=greater, guide_true=True)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='North Atlantic'))
-        qq_NAP=pw.load_ggplot(qqplot_extreme(dat_tot[19], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='North Pacific'))
-        qq_EA=pw.load_ggplot(qqplot_extreme(dat_tot[21], quant, operational_comp=operational_comp, greater=greater)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='East Asia'))
-        qq_ANZ=pw.load_ggplot(qqplot_extreme(dat_tot[23], quant, operational_comp=operational_comp, greater=greater, guide_true=True)+\
-        labs(x='ERA5 10m windspeed, K', y='Predicted 10m windspeed, m/s', title='AusNZ'))
-            
-    qq_NH.set_index("a", fontsize=30)
-    qq_SH.set_index("b", fontsize=30)
-    qq_tropics.set_index("c", fontsize=30)
-    qq_EXTRA.set_index("d", fontsize=30)
-    qq_ARC.set_index("e", fontsize=30)
-    qq_ANT.set_index("f", fontsize=30)
-    qq_EU.set_index("g", fontsize=30)
-    qq_NAM.set_index("h", fontsize=30)
-    qq_NAT.set_index("i", fontsize=30)
-    qq_NAP.set_index("j", fontsize=30)
-    qq_EA.set_index("k", fontsize=30)
-    qq_ANZ.set_index("l", fontsize=30)
-        
-    return((qq_NH|qq_SH|qq_tropics)/(qq_EXTRA|qq_ARC|qq_ANT)/(qq_EU|qq_NAM|qq_NAT)/(qq_NAP|qq_EA|qq_ANZ))
+        shown, gray = df, df.iloc[:0]
+    shown['Best'] = pd.Categorical(shown['Model'].map(label), categories=list(colors))
+    p = (ggplot() + expand_limits(x=0, y=0) + theme_bw()
+         + geom_tile(shown, aes(x='Longitude', y='Latitude', fill='Best')))
+    if len(gray):
+        p += geom_tile(gray, aes(x='Longitude', y='Latitude'), fill='gray', show_legend=False)
+    return (p + _map_layers()
+            + scale_fill_manual(values=colors, drop=False, guide=('legend' if legend else False))
+            + labs(x='', y='', title=title, fill='Best model')
+            + _map_theme(legend))
 
 
+def plot_gridpoint_magnitude(df, reference=config.DEFAULT_REFERENCE, title='', legend=False):
+    """Map of how much better the best model is at each grid point. df = rmse_point(...).
 
+    reference given: % difference in RMSE of the best data-driven model vs the reference
+                     (blue = DL better, red = reference better).
+    reference None:  % by which the runner-up's RMSE exceeds the best model's (white -> blue).
+    Replaces plot_RMSE_magnitude().
+    """
+    df = df.rename(columns={'RMSE_Best_Model': 'RMSE_best_model',
+                            'RMSE_Second_Best_Model': 'RMSE_second_best_model'}).copy()
+    best, second = df['RMSE_best_model'], df['RMSE_second_best_model']
+    if reference is not None:
+        # = (DL - reference) / reference * 100 whichever of the two is best
+        df['Magnitude'] = np.where(df['Model'] == reference, (second - best) * 100 / best,
+                                   (best - second) * 100 / second)
+        fill = scale_fill_gradientn(colors=_DIVERGING, values=_DIVERGING_AT, breaks=[-90, -50, -20, 0, 20, 50, 90],
+                                    limits=[-100, 100], name='% difference in RMSE vs ' + label(reference))
+    else:
+        df['Magnitude'] = (second - best) * 100 / second
+        fill = scale_fill_gradient(low='#FFFFFF', high='#0B559F', breaks=[0, 20, 40, 60, 80, 100], limits=[0, 90],
+                                   name='% difference in RMSE between the two best models')
+    if legend:
+        th = theme(plot_background=element_rect(fill='white'),
+                   text=element_text(family='Verdana', color='black'),
+                   axis_text=element_text(size=22),
+                   axis_title=element_text(size=22, face='bold'),
+                   title=element_text(size=24, face='bold', hjust=0),
+                   legend_title=element_text(size=24 if reference is not None else 20, face='bold'),
+                   legend_text=element_text(size=18),
+                   legend_key_width=15,
+                   legend_key_height=70,
+                   legend_position='bottom')
+    else:
+        th = _map_theme(False)
+    return (ggplot() + expand_limits(x=0, y=0) + theme_bw()
+            + geom_tile(df, aes(x='Longitude', y='Latitude', fill='Magnitude'), show_legend=legend)
+            + _map_layers() + fill
+            + labs(x='', y='', title=title)
+            + th)
+
+
+def plot_lat_lines(df, reference=config.DEFAULT_REFERENCE, title='', legend=False, ylim=50):
+    """RMSE along latitude, one line per model. df = rmse_point(..., along_lat=True).
+    reference given: lines are % difference vs the reference (y axis clipped to +-ylim).
+    Replaces plot_RMSE_line_lat()."""
+    df = df.copy()
+    models = _ordered(list(df['Model'].unique()))
+    colors = palette(models)
+    df['Model'] = pd.Categorical(df['Model'].map(label), categories=list(colors))
+    p = (ggplot() + theme_bw()
+         + geom_line(df, aes(x='Latitude', y='value', color='Model'), show_legend=legend, size=0.7)
+         + scale_color_manual(values=colors)
+         + scale_x_continuous(expand=(0, 0), breaks=[-90, -60, -30, 0, 30, 60, 90])
+         + scale_y_continuous(expand=(0, 0))
+         + labs(x='', y='', title=title)
+         + _map_theme(legend, big_legend=True))
+    if reference is not None:
+        p += coord_cartesian(ylim=[-ylim, ylim])
+    return p
+
+
+#%% QQ plots
+
+def qq_data(fields, quant, greater=True, truth='era5'):
+    """Quantiles of the tail of the truth vs the tail of each model (each beyond its own quant).
+    Upper tail: percentiles 0..98 of the values above the quantile; lower: 1..99 below it."""
+    pct = np.arange(0, 99, 1) if greater else np.arange(1, 100, 1)
+
+    def tail(x):
+        x = np.asarray(x).ravel()
+        q = np.quantile(x, quant)
+        return x[x > q] if greater else x[x < q]
+
+    true_q = np.percentile(tail(fields.truths[truth]), pct)
+    return pd.concat([pd.DataFrame({'True': true_q, 'Predicted': np.percentile(tail(fields.forecasts[m]), pct),
+                                    'Model': m}) for m in fields.models], ignore_index=True)
+
+
+def plot_qq(fields, quant, greater=True, title='', legend=False, reference=config.DEFAULT_REFERENCE, truth='era5'):
+    """QQ plot of every model's tail vs the truth's tail for one region (fields.region(...)).
+    The reference model is drawn in black. Replaces qqplot_extreme()."""
+    df = qq_data(fields, quant, greater, truth)
+    models = _ordered(fields.models)
+    colors = palette(models, overrides={reference: 'black'} if reference is not None else None)
+    df['Model'] = pd.Categorical(df['Model'].map(label), categories=list(colors))
+    axis = _var_axis(fields.var)
+    p = (ggplot(df, aes(x='True', y='Predicted', color='Model'))
+         + geom_abline(intercept=0, slope=1, linetype='dashed', color='black')
+         + geom_point(size=2.5)
+         + scale_color_manual(values=colors, guide=('legend' if legend else False))
+         + labs(x=f'{"ERA5" if truth == "era5" else truth} {axis}', y=f'Predicted {axis}', title=title)
+         + theme_bw()
+         + theme(text=element_text(family='Verdana'),
+                 axis_text=element_text(size=15),
+                 axis_title=element_text(size=21, face='bold'),
+                 title=element_text(size=28, face='bold')))
+    if legend:
+        p += theme(legend_title=element_text(size=22, face='bold'), legend_text=element_text(size=22),
+                   legend_key_size=50, legend_position='right')
+        p += guides(colour=guide_legend(override_aes={'size': 8}, order=1))
+    return p
+
+
+def qq_grid(fields, quant, greater=True, regions=None, ncol=3, letters=True, **kwargs):
+    """QQ plots for several regions of one Fields (global), lettered, legend on the last column.
+    Replaces qqplot_all(); the old 6-panel 'macro' figure is
+    qq_grid(f, q, regions=['Northern Hemisphere', ..., 'Antarctic'], ncol=2)."""
+    regions = [r for r in config.REGIONS if r != 'Global'] if regions is None else list(regions)
+    panels = [plot_qq(fields.region(r), quant, greater, title=r, legend=(i % ncol == ncol - 1), **kwargs)
+              for i, r in enumerate(regions)]
+    return panel_grid(panels, ncol=ncol, letters=letters)
