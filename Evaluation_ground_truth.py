@@ -52,8 +52,8 @@ from Evaluation_semi_operational_models import CASES, MACRO_REGIONS, log
 #%% Settings
 
 LEAD = 3                                        # lead time (days) whose valid times form the sample, or 'all'
-TRUTH = 'era5'                                  # key of config.TRUTHS
-FIG_DIR = os.path.join('figs', 'era5_2020_stats')
+TRUTHS_2022_2024 = 'era5'                                  # key of config.TRUTHS
+FIG_DIR = os.path.join('figs', 'era5_2023-2024_stats')
 TAG = ev.TAG                                    # appended to every file name
 ANOM_WINDOW_DAYS = 31                           # running-mean window of the anomalies
 REGION_MAP_X0 = -20                             # western edge of the region map; -20 keeps every box in one piece
@@ -81,7 +81,7 @@ def _lead(lead):
 
 
 def _truth_key(key):
-    return TRUTH if key is None else key
+    return TRUTHS_2022_2024 if key is None else key
 
 
 #%% Data

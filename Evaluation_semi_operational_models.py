@@ -43,11 +43,11 @@ import functions as fn
 
 MODELS = None                         # model keys to compare; None = config.ACTIVE_FORECASTS
 REFERENCE = config.DEFAULT_REFERENCE  # baseline model key, or None for no baseline
-LEADS = [3]                           # lead times (days) in the multi-lead figures; paper: [1, 3, 5, 7, 10]
-QQ_LEAD = 3                           # lead time of the regional QQ plots; paper: 5
-FIG_DIR = '2020_rerun'                # paper rerun: 'paper_rerun_v2'
+LEADS = [1, 3, 5, 7, 10]              # lead times (days) in the multi-lead figures; 2020 test: [3]
+QQ_LEAD = 5                           # lead time of the regional QQ plots; paper: 5
+FIG_DIR = os.environ.get('ESM_FIG_DIR', os.path.join('figs', f'{config.PERIOD}_operational_fcn3'))   # 2020 test: figs/2020_rerun
 RESULTS_DIR = 'results'
-TAG = '_2020_test'                    # appended to every figure file name; paper rerun: '_v2'
+TAG = os.environ.get('ESM_TAG', f'_{config.PERIOD}_fcn3')         # appended to every figure file name; 2020 test: '_2020_test'
 RECOMPUTE = False                     # True: ignore the cache in RESULTS_DIR
 
 # Named selections of data. quant None = all data. For grid-point maps, None means quantile 0
@@ -186,10 +186,25 @@ def rmse_point(case, lead, reference='default', models=None, along_lat=False, sc
     truths = ('era5',) if score_truth == 'era5' else ('era5', score_truth)
     name = f'point{"_lat" if along_lat else ""}_{case}_{lead}d{_ref_tag(reference)}'
     dep = dict(kind='rmse_point', var=c['var'], lead=lead, quant=quant, greater=c['greater'], reference=reference,
-               models=tuple(ms), along_lat=along_lat, score_truth=score_truth, **kwargs)
+               models=tuple(ms), along_lat=along_lat, score_truth=score_truth,
+               output='n_obs',   # results now carry n_obs (df of the grid-point tests); older caches lack it
+               **kwargs)
     return _cached(name, dep, lambda: fn.rmse_point(fields(c['var'], lead, ms, truths), quant=quant,
                                                     greater=c['greater'], reference=reference,
                                                     along_lat=along_lat, score_truth=score_truth, **kwargs))
+
+
+def bias_table(case, lead, models=None, score_truth='era5', **kwargs):
+    """Regional bias table (forecast - truth, rows = regions) for one case and lead time, cached.
+    kwargs go to functions.bias_region (select_by, robust)."""
+    c = CASES[case]
+    ms = _models_at(c['var'], lead, models)
+    truths = ('era5',) if score_truth == 'era5' else ('era5', score_truth)
+    name = f'bias_{case}_{lead}d'
+    dep = dict(kind='bias_table', var=c['var'], lead=lead, quant=c['quant'], greater=c['greater'],
+               models=tuple(ms), score_truth=score_truth, **kwargs)
+    return _cached(name, dep, lambda: fn.bias_table(fields(c['var'], lead, ms, truths), quant=c['quant'],
+                                                    greater=c['greater'], score_truth=score_truth, **kwargs))
 
 
 def _resolve_reference(reference):
@@ -308,6 +323,54 @@ def figure_scorecards(which='01', reference='default', leads=None, models=None, 
     return _save(fig, f'{which}_rmse_scorecard', reference) if save else fig
 
 
+def _nice_limit(x):
+    """Smallest of 1, 2, 2.5, 5 x 10^k that is >= x (colour-bar limit)."""
+    if not np.isfinite(x) or x <= 0:
+        return 1.0
+    k = 10 ** np.floor(np.log10(x))
+    return float(next(s * k for s in (1, 2, 2.5, 5, 10) if s * k >= x))
+
+
+@_timed
+def figure_bias_scorecards(which='01', leads=None, models=None, intensity=True, limit=None, save=True,
+                           **kwargs):
+    """Scorecards of the regional bias (models x lead times, one card per region) for the cases
+    in SCORECARD_SETS[which]. Fill = the bias itself (white = 0); black outline = bias
+    significantly different from 0 (two-way clustered t-test, 5 %).
+
+    intensity  True: lower-tail cases (cold extremes) get the sign flipped, so on every card
+               negative = forecast less extreme than ERA5 (undershoot), positive = more extreme.
+               False: plain forecast - ERA5 everywhere.
+    limit      colour-bar limit in data units, one per card; None = from the 90th percentile of
+               |bias| over the card's cells (larger values get the end colour).
+    kwargs     to functions.bias_region (e.g. select_by='aifs').
+    """
+    leads = LEADS if leads is None else leads
+    cases = SCORECARD_SETS[which]
+    tabs = {c: {} for c in cases}
+    for lead in leads:
+        for c in sorted(cases, key=lambda c: CASES[c]['var']):
+            if _usable(CASES[c]['var'], lead, None, models):
+                tabs[c][lead] = bias_table(c, lead, models, **kwargs)
+    panels = []
+    for c in cases:
+        flip = intensity and CASES[c]['quant'] is not None and not CASES[c]['greater']
+        if flip:
+            tabs[c] = {l: tb.assign(**{m: -tb[m] for m in fn.model_columns(tb)}) for l, tb in tabs[c].items()}
+        unit = config.UNITS[CASES[c]['var']]
+        # 90th percentile of |bias| over all cells, so a few large (Arctic) values don't wash out
+        # the rest; cells beyond the limit get the end colour (the number is still written in them)
+        vals = np.concatenate([np.abs(tb[fn.model_columns(tb)].values).ravel() for tb in tabs[c].values()])
+        lim = limit or _nice_limit(np.nanpercentile(vals, 90))
+        legend = (f'Intensity bias ({unit}), − = weaker than ERA5' if intensity and CASES[c]['quant'] is not None
+                  else f'Bias, forecast − ERA5 ({unit})')
+        panels.append(fn.scorecard_grid(tabs[c], title=CASES[c]['card'], reference=None, limit=lim,
+                                        metric='bias', legend=legend))
+    fig = fn.panel_grid(panels, ncol=len(panels), fontsize=50)
+    sel = f'_sel-{kwargs["select_by"]}' if kwargs.get('select_by') else ''
+    return _save(fig, f'{which}_bias_scorecard{sel}') if save else fig
+
+
 @_timed
 def figure_best_model_table(leads=None, models=None, results=None, save=True):
     """Best model per region and lead time for the 5 % and 1 % extremes and for all data.
@@ -357,7 +420,7 @@ def compare_models(a, b, cases=None, lead=3, models=None, results=None, plot=Tru
         for i, j in itertools.product(range(pct.shape[0]), range(pct.shape[1])):
             ax.text(j, i, f'{pct.values[i, j]:.1f}', ha='center', va='center', fontsize=8)
         fig.colorbar(im, ax=ax, label=f'% RMSE diff: {la} vs {lb}')
-        ax.set_title(f'{lead}-day lead')
+        ax.set_title(f'{lead}-day lead, {config.PERIOD}')
         fig.tight_layout()
 
         n = len(raw)
@@ -379,7 +442,7 @@ def compare_models(a, b, cases=None, lead=3, models=None, results=None, plot=Tru
         for ax2 in list(axes.flat)[n:]:
             ax2.set_visible(False)
         axes.flat[0].legend()
-        fig2.suptitle(f'RMSE: {la} vs {lb} ({lead}-day lead)')
+        fig2.suptitle(f'RMSE: {la} vs {lb} ({lead}-day lead, {config.PERIOD})')
         fig2.tight_layout()
         if save:
             os.makedirs(FIG_DIR, exist_ok=True)
@@ -437,7 +500,9 @@ def _points(cases, leads, reference, models, results, along_lat=False):
     return out
 
 
-def _map_figure(which, leads, reference, models, results, plot, name, legend_on):
+def _map_figure(which, leads, reference, models, results, plot, name, legend_on, legend_below=False):
+    """legend_below: the legends sit under the bottom row (magnitude maps); 'longitude' then goes
+    on the bottom-row panels, between their axes and the legends, instead of under the figure."""
     reference = _resolve_reference(reference)
     leads = LEADS if leads is None else leads
     cases = GRID_SETS[which]
@@ -449,10 +514,13 @@ def _map_figure(which, leads, reference, models, results, plot, name, legend_on)
             if (c, lead) not in pts:
                 continue
             title = f'{CASES[c]["card"]}, {_lead_title(lead)}'
-            panels.append(plot(pts[(c, lead)], reference, title,
-                               legend_on(r == len(leads) - 1, i == len(cases) - 1)))
+            p = plot(pts[(c, lead)], reference, title, legend_on(r == len(leads) - 1, i == len(cases) - 1))
+            if legend_below and r == len(leads) - 1:
+                p = p + labs(x='longitude') + theme(axis_title_x=fn.element_text(size=24, face='bold'))
+            panels.append(p)
     fig = fn.panel_grid(panels, ncol=len(cases), fontsize=25)
-    fig.set_supxlabel('longitude', size=24, fontweight='bold')
+    if not legend_below:
+        fig.set_supxlabel('longitude', size=24, fontweight='bold')
     fig.set_supylabel('latitude', size=24, fontweight='bold')
     return _save(fig, name, reference)
 
@@ -472,14 +540,25 @@ def figure_gridpoint_best(which='extremes', leads=None, reference='default', mod
 
 
 @_timed
-def figure_gridpoint_magnitude(which='extremes', leads=None, reference='default', models=None, results=None):
+def figure_gridpoint_magnitude(which='extremes', leads=None, reference='default', models=None, results=None,
+                               pairwise=True):
     """Map of the RMSE difference per grid point (vs the reference, or best vs runner-up when
-    reference=None); rows = lead times, columns = GRID_SETS[which]."""
+    reference=None); rows = lead times, columns = GRID_SETS[which].
+    pairwise=True (with a reference): one figure per data-driven model, that model vs the
+    reference (file name ends in _<model>). False: one figure, the best data-driven model at
+    each point ('DL') vs the reference, as in the paper."""
+    reference = _resolve_reference(reference)
+    name = f'gridpoint_magnitude_all_leads_{"extremes" if which == "extremes" else "all_values"}'
+    others = [m for m in _models(models) if m != reference]
+    if reference is not None and pairwise and results is None and len(others) > 1:
+        return [figure_gridpoint_magnitude(which, leads, reference, [reference, m], pairwise=False)
+                for m in others]
+    other = others[0] if reference is not None and len(others) == 1 else None
+
     def plot(df, ref, title, legend):
-        return fn.plot_gridpoint_magnitude(df, reference=ref, title=title, legend=legend)
-    return _map_figure(which, leads, reference, models, results, plot,
-                       f'gridpoint_magnitude_all_leads_{"extremes" if which == "extremes" else "all_values"}',
-                       legend_on=lambda last_row, last_col: last_row)
+        return fn.plot_gridpoint_magnitude(df, reference=ref, title=title, legend=legend, other=other)
+    return _map_figure(which, leads, reference, models, results, plot, name + (f'_{other}' if other else ''),
+                       legend_on=lambda last_row, last_col: last_row, legend_below=True)
 
 
 @_timed
@@ -628,8 +707,8 @@ def make_all():
         figure_qq_regions(tail, lead=QQ_LEAD)
     figure_qq_global()
     for which in GRID_SETS:
-        figure_gridpoint_best(which)
-        figure_gridpoint_magnitude(which)
+        figure_gridpoint_best(which, reference=None)   # each model its own colour
+        figure_gridpoint_magnitude(which)              # one figure per model vs the reference
     figure_lat_lines()
 
 

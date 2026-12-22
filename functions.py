@@ -17,7 +17,6 @@ import warnings
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-import linearmodels as lm
 import numpy as np
 import pandas as pd
 import patchworklib as pw
@@ -26,6 +25,7 @@ import statsmodels.stats.multitest  # needed by p_val_cor; plain `import statsmo
 import xarray as xr
 from plotnine import *
 from plotnine import scale_fill_manual, labs
+from mizani.bounds import squish
 from scipy.stats import t
 
 import config
@@ -81,6 +81,16 @@ class Fields:
 
     def flat_time(self):
         return np.repeat(self.time, len(self.lat) * len(self.lon))
+
+    def flat_codes(self, keep=slice(None)):
+        """Integer (grid point, time) cluster codes of arr.ravel()[keep], without building
+        coordinate arrays: position p in a (time, lon, lat) array is time p // P, point p % P."""
+        n_t, n_pts = len(self.time), len(self.lon) * len(self.lat)
+        if isinstance(keep, slice) and keep == slice(None):
+            return (np.tile(np.arange(n_pts, dtype=np.int32), n_t),
+                    np.repeat(np.arange(n_t, dtype=np.int32), n_pts))
+        pos = np.flatnonzero(keep)
+        return (pos % n_pts).astype(np.int32), (pos // n_pts).astype(np.int32)
 
     def region(self, name):
         """Subset to one of config.REGIONS."""
@@ -149,13 +159,85 @@ def load_fields(var, lead_days, models=None, truths=('era5',)):
 
 #%% Significance tests
 
-def _clustered_tstat(diff, lat, lon, time):
-    """t-statistic of mean(diff) with standard errors clustered by grid point and by time."""
-    _, latlon = np.unique(np.round(lat, 2) * 1000 + np.round(lon, 2), return_inverse=True)
-    df = pd.DataFrame({'Latlon': latlon, 'Time': time, 'Predicted': diff}).set_index(['Latlon', 'Time'])
+# Cluster-robust t-tests:
+#   'numpy'    (default) closed-form formulas below; low memory, fast
+#   'panelols' the original linearmodels PanelOLS code; gives the same numbers (checked by
+#              verify_significance.py) but needs ~10x the data in memory and is much slower
+SIGNIFICANCE_BACKEND = 'numpy'
+
+
+def _panelols_twoway_tstat(diff, point, time_idx):
+    """Reference implementation (original code): PanelOLS on an intercept, errors clustered by
+    grid point and by time. Grid points are identified by integer codes (Fields.flat_codes)."""
+    import linearmodels as lm
+    df = pd.DataFrame({'Latlon': point, 'Time': time_idx, 'Predicted': diff}).set_index(['Latlon', 'Time'])
     res = lm.PanelOLS(df['Predicted'], pd.DataFrame({'Intercept': 1.0}, index=df.index)
                       ).fit(cov_type='clustered', cluster_entity=True, cluster_time=True)
     return float(res.tstats.iloc[0])
+
+
+def _panelols_pointwise_tstats(diff, point, times, n_points):
+    """Reference implementation (original code): one PanelOLS per grid point, clustered by time."""
+    import linearmodels as lm
+    tvals = np.full(n_points, np.nan)
+    n_obs = np.bincount(point, minlength=n_points)
+    order = np.argsort(point, kind='stable')
+    bounds = np.r_[0, np.cumsum(n_obs)]
+    t0 = time.perf_counter()
+    for i in range(n_points):
+        if (i + 1) % 5000 == 0 or i + 1 == n_points:
+            el = time.perf_counter() - t0
+            print(f'    grid-point tests {i + 1}/{n_points}: {_duration(el)} elapsed, '
+                  f'~{_duration(el / (i + 1) * (n_points - i - 1))} left', flush=True)
+        idx = order[bounds[i]:bounds[i + 1]]
+        if idx.size == 0:
+            continue
+        y = pd.Series(diff[idx], index=pd.MultiIndex.from_arrays([np.zeros(idx.size), times[idx]],
+                                                                 names=['Point', 'Time']), name='Values')
+        res = lm.PanelOLS(y, pd.DataFrame({'Intercept': 1.0}, index=y.index)
+                          ).fit(cov_type='clustered', cluster_entity=False, cluster_time=True)
+        tvals[i] = res.tstats.iloc[0]
+    return tvals, n_obs
+
+
+def _twoway_clustered_tstat(diff, point, time_idx):
+    """t-statistic of mean(diff), standard errors clustered two-way by grid point and by time.
+
+    Same number as linearmodels PanelOLS(diff ~ intercept).fit(cov_type='clustered',
+    cluster_entity=True, cluster_time=True), computed directly (verify_significance.py). With
+    e = diff - mean(diff), each cluster dimension contributes the squared within-cluster sums of
+    e, and the intersection (here: single observations, since every (point, time) pair occurs
+    once) is subtracted (Cameron, Gelbach & Miller 2011). PanelOLS.fit's default debiased=True
+    adds the small-sample factor n / (n - 1) (n - k with k = 1 regressor):
+        Var(mean) = [sum_g (sum_{i in g} e_i)^2 + sum_t (sum_{i in t} e_i)^2 - sum_i e_i^2] / (n (n - 1))
+    """
+    d = np.asarray(diff, dtype=np.float64)
+    n = d.size
+    m = d.mean()
+    e = d - m
+    s_pt = np.bincount(point, weights=e)
+    s_t = np.bincount(time_idx, weights=e)
+    var = (s_pt @ s_pt + s_t @ s_t - e @ e) / (n * (n - 1))
+    if var <= 0:   # possible in two-way clustering (the intersection term is subtracted)
+        warnings.warn(f'two-way clustered variance is {var:.3g} (not positive); t-statistic set to NaN')
+        return np.nan
+    return m / np.sqrt(var)
+
+
+def _pointwise_tstats(diff, point, n_points):
+    """Per grid point: t-statistic of mean(diff) with standard errors clustered by time, and the
+    number of observations. Every time occurs once per point, so clustering by time equals the
+    heteroskedasticity-robust (White) variance; with PanelOLS's default small-sample factor
+    n / (n - 1): Var(mean) = sum_i e_i^2 / (n (n - 1)). Same numbers as
+    PanelOLS(...).fit(cov_type='clustered', cluster_entity=False, cluster_time=True) per point."""
+    d = np.asarray(diff, dtype=np.float64)
+    n = np.bincount(point, minlength=n_points).astype(np.float64)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        m = np.bincount(point, weights=d, minlength=n_points) / n
+        e = d - m[point]
+        ss = np.bincount(point, weights=e * e, minlength=n_points)
+        tvals = m / np.sqrt(ss / (n * (n - 1)))
+    return tvals, n.astype(np.int64)
 
 
 def _weighted_tstat(diff, w):
@@ -219,8 +301,9 @@ def rmse_region(f, quant=None, greater=True, reference=config.DEFAULT_REFERENCE,
     rmse = {m: (np.sum(wq * sq[m]) / n) ** 0.5 for m in models}
 
     if robust:
-        lat, lon, time = f.flat_lat()[keep], f.flat_lon()[keep], f.flat_time()[keep]
-        test = lambda d: _clustered_tstat(d, lat, lon, time)
+        point, time_idx = f.flat_codes(keep)
+        tfun = _panelols_twoway_tstat if SIGNIFICANCE_BACKEND == 'panelols' else _twoway_clustered_tstat
+        test = lambda d: tfun(d, point, time_idx)
     else:
         test = lambda d: _weighted_tstat(d, wq)
 
@@ -258,6 +341,58 @@ def rmse_table(fields, quant=None, greater=True, reference=config.DEFAULT_REFERE
     return pd.DataFrame(rows).T[list(rows[regions[0]].index)]
 
 
+#%% Regional bias
+
+def bias_region(f, quant=None, greater=True, score_truth='era5', select_by=None, robust=True):
+    """Cos-weighted mean error (forecast - truth) of every model over one region.
+
+    quant, greater, score_truth, select_by, robust: as in rmse_region (same point selection).
+
+    Returns a Series: one bias per model, then 's <model>' for every model (1 = bias
+    significantly different from 0, two-sided 5 %, errors clustered by grid point and time).
+    The test is on w * (forecast - truth), whose plain mean is the reported bias.
+    """
+    models = f.models
+    o_sel = f.truths['era5'].ravel()
+    w = f.cos_weights()
+    selector = o_sel if select_by is None else f.forecasts[select_by].ravel()
+    if quant is None:
+        keep = slice(None)
+    else:
+        thr = np.quantile(selector, quant)
+        keep = selector > thr if greater else selector < thr
+
+    obs = f.truths[score_truth].ravel()[keep]
+    wq = w[keep]
+    n = len(obs)
+    werr = {m: wq * (f.forecasts[m].ravel()[keep] - obs) for m in models}
+    out = {m: float(np.sum(werr[m]) / n) for m in models}
+
+    if robust:
+        point, time_idx = f.flat_codes(keep)
+        test = lambda d: _twoway_clustered_tstat(d, point, time_idx)
+    else:
+        test = lambda d: _weighted_tstat(d, np.ones_like(d))
+    lo2, hi2 = t(df=n).ppf(0.025), t(df=n).ppf(0.975)
+    for m in models:
+        ts = test(werr[m])
+        out[f's {m}'] = float((ts > hi2) or (ts < lo2))
+    return pd.Series(out, dtype=float)
+
+
+def bias_table(fields, quant=None, greater=True, regions=None, verbose=True, **kwargs):
+    """bias_region for every region -> DataFrame (rows = regions)."""
+    regions = list(config.REGIONS if regions is None else regions)
+    rows = {}
+    for r in regions:
+        t0 = time.perf_counter()
+        rows[r] = bias_region(fields.region(r), quant=quant, greater=greater, **kwargs)
+        if verbose:
+            print(f'    bias {fields.var} {fields.lead_days}d q={quant}: {r} ({_duration(time.perf_counter() - t0)})',
+                  flush=True)
+    return pd.DataFrame(rows).T[list(rows[regions[0]].index)]
+
+
 #%% Grid-point RMSE
 
 def rmse_point(fields, quant=0.95, greater=True, reference=config.DEFAULT_REFERENCE, along_lat=False,
@@ -279,8 +414,9 @@ def rmse_point(fields, quant=0.95, greater=True, reference=config.DEFAULT_REFERE
         raise ValueError(f'reference {reference!r} not among the models {models}')
 
     sel = fields.truths['era5'] if select_by is None else fields.forecasts[select_by]
-    thr = (xr.DataArray(sel, dims=('time', 'longitude', 'latitude')).chunk(dict(time=-1))
-           .quantile(quant, dim='time').values)
+    # per-point quantile over time (linear interpolation, as xarray's .quantile); plain numpy,
+    # since dask's quantile passes `interpolation=`, which numpy >= 2.4 no longer accepts
+    thr = np.quantile(sel, quant, axis=0)
     keep = (sel >= thr) if greater else (sel <= thr)
     keep = keep.ravel()
 
@@ -335,32 +471,37 @@ def rmse_point(fields, quant=0.95, greater=True, reference=config.DEFAULT_REFERE
         out['Model'] = out['Best_Model']
         return out
 
-    pos = {k: i for i, k in enumerate(zip(rmse['Latitude'], rmse['Longitude']))}
-    tvals = np.full(len(rmse), np.nan)
-    t0, n_pts = time.perf_counter(), len(pos)
-    for k, ((la, lo_), g) in enumerate(samples.groupby(['Latitude', 'Longitude'], sort=False), 1):
-        if k % 5000 == 0 or k == n_pts:
-            el = time.perf_counter() - t0
-            print(f'    grid-point tests {k}/{n_pts}: {_duration(el)} elapsed, '
-                  f'~{_duration(el / k * (n_pts - k))} left', flush=True)
-        i = pos[(la, lo_)]
-        d = g[cols[best_i[i]]].values - g[cols[second_i[i]]].values
-        y = pd.Series(d, index=pd.MultiIndex.from_arrays([g['Latitude'].values, g['Time'].values],
-                                                         names=['Latitude', 'Time']), name='Values')
-        res = lm.PanelOLS(y, pd.DataFrame({'Intercept': 1.0}, index=y.index)
-                          ).fit(cov_type='clustered', cluster_entity=False, cluster_time=True)
-        tvals[i] = res.tstats.iloc[0]
+    # row of `rmse` (grid point) of every sample, then best-minus-runner-up squared error per sample
+    point = pd.MultiIndex.from_frame(rmse[['Latitude', 'Longitude']]).get_indexer(
+        pd.MultiIndex.from_frame(samples[['Latitude', 'Longitude']]))
+    sv = samples[cols].values
+    rows = np.arange(len(samples))
+    d = sv[rows, best_i[point]] - sv[rows, second_i[point]]
+    if SIGNIFICANCE_BACKEND == 'panelols':
+        tvals, n_obs = _panelols_pointwise_tstats(d, point, samples['Time'].values, len(rmse))
+    else:
+        tvals, n_obs = _pointwise_tstats(d, point, len(rmse))
 
     out['t_stat'] = tvals
+    out['n_obs'] = n_obs   # observations per point = df of the t-test (see p_val_cor)
     out['Model'] = names[best_i]
     out['RMSE_best_model'] = best_v
     out['RMSE_second_best_model'] = second_v
     return out
 
 
-def p_val_cor(dat, df=36, alpha=0.1):
+def p_val_cor(dat, df=None, alpha=0.1):
     """Two-sided p-values of the grid-point t-tests, FDR (Benjamini-Hochberg) corrected.
-    df = number of observations per grid point minus one-ish (36 for the 5 % tails of 2020)."""
+
+    df: degrees of freedom of the t distribution. None (default) = each grid point's number of
+    observations, the 'n_obs' column of rmse_point(). That reproduces the 36 the original code
+    hard-coded for the 5 % tails of 2020 (702 times -> 36 per point) and adapts to any period,
+    tail or lead time. A number = use that df for every point."""
+    if df is None:
+        if 'n_obs' not in dat:
+            raise ValueError("rmse_point() result has no 'n_obs' column (computed before it existed); "
+                             'recompute it, or pass df explicitly')
+        df = dat['n_obs'].to_numpy()
     dat = dat.copy()
     dat['Model'] = np.where(dat['Model'] == 'ML', 'DL', dat['Model'])
     # Coerce to plain floats (handles entries that are 1-element Series from older runs)
@@ -468,9 +609,24 @@ def panel_grid(panels, ncol, letters=True, by='row', fontsize=30, figsize=None):
 
 #%% Scorecards (regional RMSE per lead time)
 
-def _scorecard_data(tables, region, reference, short_leads):
+def _scorecard_data(tables, region, reference, short_leads, metric='rmse'):
     leads = sorted(tables)
     models = _ordered(list(dict.fromkeys(m for d in leads for m in model_columns(tables[d]))))
+    if metric == 'bias':
+        # fill = the bias itself (relative to 0); outline = significantly different from 0
+        rows = []
+        for d in leads:
+            row = tables[d].loc[region]
+            for m in models:
+                if m in row.index and pd.notna(row[m]):
+                    sig = row.get(f's {m}', 0.0)
+                    rows.append(dict(Model=label(m), Days=_lead_label(d, short_leads), Value=f'{row[m]:.2f}',
+                                     Difference=float(row[m]),
+                                     Significance='yes' if (pd.notna(sig) and sig == 1) else 'no'))
+        df = pd.DataFrame(rows)
+        df['Model'] = pd.Categorical(df['Model'], categories=[label(m) for m in reversed(models)])
+        df['Days'] = pd.Categorical(df['Days'], categories=[_lead_label(d, short_leads) for d in leads])
+        return df, len(models)
     if reference is not None and reference not in models:
         raise ValueError(f'reference {reference!r} not among the models {models}')
     order = ([reference] if reference is not None else []) + [m for m in models if m != reference]
@@ -488,7 +644,7 @@ def _scorecard_data(tables, region, reference, short_leads):
                 sig = row.get(f's {m}', 0.0) if m != reference else 0.0
             else:
                 sig = row.get('s Best', 0.0) if m == best else 0.0
-            rows.append(dict(Model=label(m), Days=_lead_label(d, short_leads), RMSE=round(vals[m], 2),
+            rows.append(dict(Model=label(m), Days=_lead_label(d, short_leads), Value=round(vals[m], 2),
                              Difference=(vals[m] - base) / base * 100,
                              Significance='yes' if (pd.notna(sig) and sig == 1) else 'no'))
     df = pd.DataFrame(rows)
@@ -499,53 +655,71 @@ def _scorecard_data(tables, region, reference, short_leads):
 
 
 def plot_scorecard(tables, region, reference=config.DEFAULT_REFERENCE, limit=60,
-                   text_size_table=30, text_size_axis=28, short_leads=True):
-    """One scorecard: models x lead times for one region, with the RMSE written in each cell.
+                   text_size_table=38, text_size_axis=42, short_leads=True, metric='rmse', legend=None,
+                   reverse=False):
+    """One scorecard: models x lead times for one region, with the score written in each cell.
 
-    tables     {lead_days: rmse_table(...)}; any lead times, any models. A model missing at a
-               lead time (e.g. a run that only has the 3-day lead) leaves that cell empty.
+    tables     {lead_days: rmse_table(...)} (or bias_table(...) with metric='bias'); any lead
+               times, any models. A model missing at a lead time leaves that cell empty.
     reference  model key: fill = % difference in RMSE vs that model; black outline = significantly
                different from it ('s <model>' column).
                None: fill = % difference from the mean RMSE of the models in that cell; black
                outline = the best model, if significantly better than the runner-up ('s Best').
-    limit      the fill scale runs from -limit to +limit %.
+               Ignored with metric='bias'.
+    metric     'rmse', or 'bias': fill = the bias itself (white = 0), black outline = bias
+               significantly different from 0.
+    limit      the fill scale runs from -limit to +limit (% for rmse, data units for bias).
+    legend     colour-bar title (None = default for the metric).
+    reverse    metric='bias' only: flip the colours (blue = high), for scores where higher is
+               better (e.g. a Brier skill score), so blue means better as on the RMSE cards.
     """
-    df, _ = _scorecard_data(tables, region, reference, short_leads)
-    legend = ('% difference in RMSE vs ' + label(reference)) if reference is not None \
-        else '% difference from mean RMSE of the models'
+    df, _ = _scorecard_data(tables, region, reference, short_leads, metric)
+    if metric == 'bias':
+        legend = legend or 'Bias'
+        fill = scale_fill_gradientn(colors=_DIVERGING[::-1] if reverse else _DIVERGING,
+                                    values=list(np.linspace(0, 1, len(_DIVERGING))),
+                                    limits=[-limit, limit], breaks=[limit * f for f in (-1, -.5, 0, .5, 1)],
+                                    labels=lambda bs: [f'{b:g}' for b in bs], name=legend, oob=squish)
+    else:
+        legend = legend or (('% difference in RMSE vs ' + label(reference)) if reference is not None
+                            else '% difference from mean RMSE of the models')
+        fill = scale_fill_gradientn(colors=_DIVERGING, values=_DIVERGING_AT, limits=[-limit, limit],
+                                    breaks=[round(limit * f) for f in (-1, -.5, -1 / 6, 0, 1 / 6, .5, 1)],
+                                    name=legend)
     return (ggplot(df, aes(x='Days', y='Model'))
             + geom_tile(aes(fill='Difference', color='Significance', width=0.9, height=0.9), size=4)
             + scale_color_manual(values={'no': 'white', 'yes': 'black'}, guide=False)
-            + geom_text(aes(label='RMSE'), color='black', size=text_size_table)
-            + scale_fill_gradientn(colors=_DIVERGING, values=_DIVERGING_AT, limits=[-limit, limit],
-                                   breaks=[round(limit * f) for f in (-1, -.5, -1 / 6, 0, 1 / 6, .5, 1)],
-                                   name=legend)
+            + geom_text(aes(label='Value'), color='black', size=text_size_table)
+            + fill
             + scale_y_discrete(drop=False)
             + theme_minimal()
             + theme(plot_background=element_rect(fill='white'),
                     text=element_text(family='Verdana', color='black'),
                     axis_text=element_text(size=text_size_axis),
-                    axis_title=element_text(size=32, face='bold'),
-                    title=element_text(size=44, face='bold', hjust=0),
-                    legend_title=element_text(size=34, face='bold'),
-                    legend_text=element_text(size=28),
+                    axis_title=element_text(size=50, face='bold'),
+                    title=element_text(size=56, face='bold', hjust=0),
+                    legend_title=element_text(size=46, face='bold'),
+                    legend_text=element_text(size=40),
                     legend_key_width=20,
                     legend_key_height=150,
                     legend_position='bottom'))
 
 
-def scorecard_grid(tables, title='', reference=config.DEFAULT_REFERENCE, regions=None, limit=60):
+def scorecard_grid(tables, title='', reference=config.DEFAULT_REFERENCE, regions=None, limit=60,
+                   metric='rmse', legend=None, reverse=False):
     """Scorecards for all regions: 'Global' on top (with legend and title), the rest in pairs.
-    Panel height grows with the number of models. Replaces tile_depth_all()."""
+    Panel height grows with the number of models. Replaces tile_depth_all().
+    metric / legend: see plot_scorecard."""
     regions = list(config.REGIONS if regions is None else regions)
-    _, n_models = _scorecard_data(tables, regions[0], reference, True)
-    size = (6.4, 1.6 * n_models)                      # 3 models -> plotnine's default 6.4 x 4.8
+    _, n_models = _scorecard_data(tables, regions[0], reference, True, metric)
+    size = (8.0, 1.6 * n_models)                      # wide enough for the large axis labels
+    kw = dict(metric=metric, legend=legend, reverse=reverse)
     panels = []
     if 'Global' in regions:
         panels.append(pw.load_ggplot(
-            plot_scorecard(tables, 'Global', reference, limit, text_size_table=40, text_size_axis=30,
-                           short_leads=False) + labs(x='', y='Global', title=title), figsize=size))
-    rest = [pw.load_ggplot(plot_scorecard(tables, r, reference, limit) + labs(x='', y=r)
+            plot_scorecard(tables, 'Global', reference, limit, text_size_table=50, text_size_axis=48,
+                           short_leads=False, **kw) + labs(x='', y='Global', title=title), figsize=size))
+    rest = [pw.load_ggplot(plot_scorecard(tables, r, reference, limit, **kw) + labs(x='', y=r)
                            + theme(legend_position='none'), figsize=size)
             for r in regions if r != 'Global']
     pairs = panel_grid(rest, ncol=2, letters=False) if rest else None
@@ -636,7 +810,8 @@ def plot_gridpoint_best(df, reference=config.DEFAULT_REFERENCE, title='', legend
     if reference is not None:
         colors = {label(reference): 'red', DL: 'blue'}
     else:
-        colors = palette(_ordered([m for m in df['Model'].unique()]))
+        ms = _ordered([m for m in df['Model'].unique()])
+        colors = palette(ms, overrides={m: config.FORECASTS.get(m, {}).get('map_color') for m in ms})
     if significant_only:
         if 'Sig_Model_cor' not in df:
             raise ValueError('significant_only=True needs the output of p_val_cor()')
@@ -655,12 +830,14 @@ def plot_gridpoint_best(df, reference=config.DEFAULT_REFERENCE, title='', legend
             + _map_theme(legend))
 
 
-def plot_gridpoint_magnitude(df, reference=config.DEFAULT_REFERENCE, title='', legend=False):
+def plot_gridpoint_magnitude(df, reference=config.DEFAULT_REFERENCE, title='', legend=False, other=None):
     """Map of how much better the best model is at each grid point. df = rmse_point(...).
 
     reference given: % difference in RMSE of the best data-driven model vs the reference
                      (blue = DL better, red = reference better).
     reference None:  % by which the runner-up's RMSE exceeds the best model's (white -> blue).
+    other:           the one data-driven model when rmse_point got only [reference, other]; only
+                     names it in the legend title.
     Replaces plot_RMSE_magnitude().
     """
     df = df.rename(columns={'RMSE_Best_Model': 'RMSE_best_model',
@@ -671,7 +848,11 @@ def plot_gridpoint_magnitude(df, reference=config.DEFAULT_REFERENCE, title='', l
         df['Magnitude'] = np.where(df['Model'] == reference, (second - best) * 100 / best,
                                    (best - second) * 100 / second)
         fill = scale_fill_gradientn(colors=_DIVERGING, values=_DIVERGING_AT, breaks=[-90, -50, -20, 0, 20, 50, 90],
-                                    limits=[-100, 100], name='% difference in RMSE vs ' + label(reference))
+                                    limits=[-100, 100],
+                                    # two lines: one long line is wider than the map and squeezes
+                                    # the bottom-row panels
+                                    name=('% difference in RMSE,\n' + (f'{label(other)} ' if other else '')
+                                          + 'vs ' + label(reference)))
     else:
         df['Magnitude'] = (second - best) * 100 / second
         fill = scale_fill_gradient(low='#FFFFFF', high='#0B559F', breaks=[0, 20, 40, 60, 80, 100], limits=[0, 90],
